@@ -324,7 +324,7 @@ namespace {
 	{
 		return [ctrlrInfo, synthInfo](const Bytes& req) -> Bytes {
 			const CM_TEST::Request r = CM_TEST::ParseRequest(req);
-			if (!r.valid || r.v2 || !r.read || r.addr != InfoBaseProvisional) return {};
+			if (!r.valid || r.v2 || !r.read || r.addr != InfoBase) return {};
 			if (r.space == static_cast<std::uint8_t>(ReportTypes::HOST_REPORT_ID_CTRLR) && !ctrlrInfo.empty())
 				return CM_TEST::OkResponse(req, ctrlrInfo);
 			if (r.space == static_cast<std::uint8_t>(ReportTypes::HOST_REPORT_ID_SYNTH) && !synthInfo.empty())
@@ -361,7 +361,7 @@ TEST_F(ProtocolNegotiation, V1ControllerStaysV1)
 	EXPECT_FALSE(probe.v2);
 	EXPECT_EQ(probe.space, static_cast<std::uint8_t>(ReportTypes::HOST_REPORT_ID_CTRLR));
 	EXPECT_TRUE(probe.read);
-	EXPECT_EQ(probe.addr, InfoBaseProvisional);
+	EXPECT_EQ(probe.addr, InfoBase);
 	EXPECT_EQ(probe.readLen, InfoWords * 2);
 }
 
@@ -480,6 +480,28 @@ TEST_F(ProtocolV2Link, RequestsCarryConsecutiveSequenceNumbers)
 	EXPECT_EQ(c.flags & FlagRead, 0);
 	EXPECT_EQ(c.len, 8);
 	EXPECT_EQ(c.rdlen, 0);
+}
+
+// IMGIDX add returns the new image index in the response ADDR (an exception to "ADDR echoed");
+//  ImageOps reads it from the response fields, so it must survive the v2 -> v1 conversion.
+TEST_F(ProtocolV2Link, ImageIndexAddReturnsIndexInResponseAddr)
+{
+	HostReport add(HostReport::Actions::CTRLR_IMGIDX, HostReport::Dir::WRITE, 0);
+	ReportFields f = add.Fields();
+	f.context = static_cast<std::uint8_t>(HostReport::ImageIndexOperations::ADD_ENTRY);
+	add.Fields(f);
+	add.Payload<Bytes>(Bytes(16, 0xAB));
+
+	auto h = conn.SendMsg(add);
+	Header req = SentHeader(0);
+	EXPECT_EQ(req.cmd, 0x15);
+	EXPECT_EQ(req.subcmd, 0);
+	EXPECT_EQ(req.addr, 0u);
+
+	req.addr = 7;
+	conn.InjectRx(ReplyTo(req, Status::OK));
+	ASSERT_EQ(conn.WaitForStatus(h, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(conn.Response(h).Fields().addr, 7);
 }
 
 TEST_F(ProtocolV2Link, OutOfOrderRepliesMatchedBySequenceNumber)

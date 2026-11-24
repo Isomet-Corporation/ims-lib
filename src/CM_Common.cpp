@@ -158,7 +158,7 @@ namespace iMS {
 	// sent any response (a v1 device answers with zeros).
 	ProtocolV2::ProtocolInfo CM_Common::ReadProtocolInfo(HostReport::Actions action, bool& answered)
 	{
-		HostReport rpt(action, HostReport::Dir::READ, ProtocolV2::InfoBaseProvisional);
+		HostReport rpt(action, HostReport::Dir::READ, ProtocolV2::InfoBase);
 		ReportFields f = rpt.Fields();
 		f.len = static_cast<std::uint16_t>(ProtocolV2::InfoWords * 2);
 		rpt.Fields(f);

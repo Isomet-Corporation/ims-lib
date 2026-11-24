@@ -134,10 +134,9 @@ namespace ProtocolV2 {
 
 	constexpr std::uint16_t InfoMagic = 0x50A5;
 	constexpr std::size_t InfoWords = 10;
-	// PROVISIONAL: register address of the protocol info block in both CTRLR_REG and SYNTH_REG
-	//  spaces.  To be allocated by firmware (09-26-015-SPEC-001 open item 1); probing is off by
-	//  default until it is.
-	constexpr std::uint16_t InfoBaseProvisional = 0x00F0;
+	// Register address of the protocol info block (registers 176-185), the same in the CTRLR_REG
+	//  and SYNTH_REG spaces (09-26-015-SPEC-001 §7).
+	constexpr std::uint16_t InfoBase = 176;
 
 	enum Feature : std::uint32_t {
 		FEATURE_INTR_INLINE = 1u << 0,
