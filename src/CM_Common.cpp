@@ -490,14 +490,17 @@ namespace iMS {
     }
 
     // Response matching for connections that deliver all responses in one byte stream (Ethernet,
-    // FTDI, RS422).  The device answers every request exactly once and in order, but the protocol
-    // has no sequence number, so the stream is split into complete frames and each frame is given
-    // to the oldest outstanding message whose request it matches:
+    // FTDI, RS422).  The device answers every request exactly once, in order for each target
+    // (controller or synthesiser), but a controller response can overtake an earlier synthesiser
+    // request that the controller is still relaying.  The protocol has no sequence number, so the
+    // stream is split into complete frames and each frame is given to the oldest outstanding
+    // message whose request it matches:
     //  - a message that times out stays first in line (m_lateWaiting) so that its late response
     //    is absorbed by it rather than by the next message;
     //  - each frame is checked against the request (device type, action, and ADDR where the
     //    firmware guarantees to echo it), so a response can't be credited to the wrong message;
-    //  - if a frame matches a newer message, the older ones' responses are taken to be lost.
+    //  - if a frame matches a newer message, the older ones for the same target are taken to have
+    //    lost their responses.  Older messages for the other target are still waiting.
 
     // Extract the next complete frame from the shared receive stream.  Bytes that can't start a
     // frame are discarded.  Returns false if no complete frame is buffered yet.
@@ -583,32 +586,43 @@ namespace iMS {
 
     // Outstanding messages in handle (= transmit) order: those waiting for a late response, those
     // sent and awaiting a response, and the first unsent one (its response can arrive before the
-    // sender thread marks it sent).  At most MatchLookahead messages are returned.
+    // sender thread marks it sent).  Up to MatchLookahead messages are returned for each target,
+    // so a controller response is still matched when many synthesiser requests are ahead of it.
     std::vector<std::shared_ptr<Message>> CM_Common::OutstandingMessages()
     {
         std::vector<std::shared_ptr<Message>> outstanding;
-        for (auto& lw : m_lateWaiting) outstanding.push_back(lw.second);
+        std::size_t perTarget[2] = { 0, 0 };
+        auto targetOf = [](const std::shared_ptr<Message>& m) -> std::size_t {
+            return (m->RequestFields().ID == ReportTypes::HOST_REPORT_ID_SYNTH) ? 1 : 0;
+        };
+        auto take = [&](const std::shared_ptr<Message>& m) {
+            std::size_t& n = perTarget[targetOf(m)];
+            if (n < MatchLookahead) { outstanding.push_back(m); n++; }
+        };
+        for (auto& lw : m_lateWaiting) take(lw.second);
 
         // Hold the queue lock so SendMsg can't allocate a handle the cursor then moves past
         // before the message is registered.
         std::unique_lock<std::mutex> txlck{ m_txmutex };
         MessageHandle cursor = m_rxCursor;
         bool advancing = true;
+        std::size_t examined = 0;
         m_msgRegistry.forEachMessageFrom(m_rxCursor, [&](const std::shared_ptr<Message>& m) {
             const Message::Status s = m->getStatus();
             if ((s == Message::Status::SENT) || (s == Message::Status::RX_PARTIAL)) {
                 advancing = false;
-                outstanding.push_back(m);
+                take(m);
             }
             else if (s == Message::Status::UNSENT) {
-                outstanding.push_back(m);
+                take(m);
                 return false;  // everything after this is unsent too
             }
             else if (advancing) {
                 // Complete, or an interrupt: can never be outstanding again
                 cursor = m->getMessageHandle() + 1;
             }
-            return outstanding.size() < MatchLookahead;
+            // Stop once both targets have a full window, or after a bounded search
+            return ((perTarget[0] < MatchLookahead) || (perTarget[1] < MatchLookahead)) && (++examined < MaxMatchSearch);
         });
         m_rxCursor = cursor;
         txlck.unlock();
@@ -617,7 +631,6 @@ namespace iMS {
             [](const std::shared_ptr<Message>& a, const std::shared_ptr<Message>& b) {
                 return a->getMessageHandle() < b->getMessageHandle();
             });
-        if (outstanding.size() > MatchLookahead) outstanding.resize(MatchLookahead);
         return outstanding;
     }
 
@@ -673,8 +686,14 @@ namespace iMS {
             return;
         }
 
-        // Responses arrive in request order, so older outstanding messages won't get one
-        for (std::size_t i = 0; i < idx; i++) MarkResponseLost(outstanding[i]);
+        // Responses arrive in request order for each target, so older outstanding messages for the
+        // same target won't get one.  (A frame with a bad CRC goes to the oldest message, idx 0.)
+        const auto frameTarget = frame[0];
+        for (std::size_t i = 0; i < idx; i++) {
+            const bool synthReq = outstanding[i]->RequestFields().ID == ReportTypes::HOST_REPORT_ID_SYNTH;
+            const bool synthFrame = frameTarget == static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_SYNTH);
+            if (synthReq == synthFrame) MarkResponseLost(outstanding[i]);
+        }
 
         const auto& m = outstanding[idx];
         auto late = m_lateWaiting.find(m->getMessageHandle());

@@ -253,6 +253,8 @@ namespace iMS {
         const std::chrono::milliseconds lateResponseTimeout{ 5000 };
         // How many outstanding messages to search for a match when a response doesn't match the oldest
         static constexpr std::size_t MatchLookahead = 16;
+        // Most outstanding messages examined to fill both targets' lookahead
+        static constexpr std::size_t MaxMatchSearch = 1024;
         HRClock::time_point m_lastRxTime{ HRClock::now() };
         // Every message with a lower handle is complete (or an interrupt), so the search for
         //  outstanding messages can start here rather than at the start of the registry
