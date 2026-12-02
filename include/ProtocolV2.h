@@ -16,6 +16,7 @@
 #include "IOReport.h"
 
 #include <cstdint>
+#include <chrono>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -131,6 +132,15 @@ namespace ProtocolV2 {
 	std::vector<std::uint8_t> ToV1DeviceFrame(const Header& hdr, const std::vector<std::uint8_t>& payload);
 
 	// --- Capability discovery ---------------------------------------------------------------
+
+	// Shortest host timeout for a synthesiser-target request: longer than the controller's
+	//	1 s relay timeout, so its TARGET_TIMEOUT answer arrives first (spec §8.4)
+	constexpr std::chrono::milliseconds SynthTargetMinTimeout{ 1500 };
+
+	// A request answered BUSY (not executed) is resent after BusyRetryDelay, until BusyRetryLimit
+	//	after its first BUSY.  The controller's relay resync ends within 5 s (spec §10).
+	constexpr std::chrono::milliseconds BusyRetryDelay{ 50 };
+	constexpr std::chrono::milliseconds BusyRetryLimit{ 6000 };
 
 	constexpr std::uint16_t InfoMagic = 0x50A5;
 	constexpr std::size_t InfoWords = 10;

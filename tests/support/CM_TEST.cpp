@@ -132,6 +132,9 @@ namespace iMS {
 		info.pverMax = ProtocolV2::Version;
 		info.maxInflight = maxInflight;
 		info.maxPayload = maxPayload;
+		// A synth reachable with the same limits, so synth-target tests aren't held to one at a time
+		info.relayMaxInflight = maxInflight;
+		info.relayMaxPayload = maxPayload;
 		UseProtocolV2(info);
 	}
 
@@ -315,9 +318,10 @@ namespace iMS {
 				m_txcond.wait(lck, [&] { return !DeviceIsOpen || (!m_queue.empty() && !m_hold); });
 				if (!DeviceIsOpen) break;
 				m = m_queue.front();
-				m_queue.pop();
+				m_queue.pop_front();
 			}
 
+			if (!AwaitSendWindow(m)) continue;
 			const Bytes request = m->SerialStream();
 
 			bool fail = false;

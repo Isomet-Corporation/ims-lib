@@ -372,7 +372,7 @@ namespace iMS {
 
 			// Clear Message Lists
             m_msgRegistry.clear();
-			while (!m_queue.empty()) m_queue.pop();
+			while (!m_queue.empty()) m_queue.pop_front();
 			while (!pImpl->m_rxBuf.empty()) pImpl->m_rxBuf.pop_front();
 
 			// Start Report Sending Thread
@@ -471,7 +471,7 @@ namespace iMS {
                 if (!DeviceIsOpen) break;
 
                 m = m_queue.front();
-                m_queue.pop();  // delete from queue
+                m_queue.pop_front();  // delete from queue
             }
 
             // Get HostReport bytes and send to device

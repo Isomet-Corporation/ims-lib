@@ -369,7 +369,7 @@ namespace iMS {
 
 			// Clear Message Lists
 			m_msgRegistry.clear();
-			while (!m_queue.empty()) m_queue.pop();
+			while (!m_queue.empty()) m_queue.pop_front();
 
             {
                 std::lock_guard<std::mutex> lock(m_rxmutex);
@@ -488,8 +488,11 @@ namespace iMS {
                 if (!DeviceIsOpen) break;
 
                 m = m_queue.front();
-                m_queue.pop();  // delete from queue
+                m_queue.pop_front();  // delete from queue
             }
+
+            // Protocol v2: wait for room in the device's in-flight windows
+            if (!AwaitSendWindow(m)) continue;
 
             // Get HostReport bytes and send to device
             DWORD totalBytesWritten = 0;

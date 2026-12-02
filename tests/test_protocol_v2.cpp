@@ -543,11 +543,11 @@ TEST_F(ProtocolV2Link, IdenticalRequestsAnsweredInReverseOrder)
 // and the timed-out request's SEQ isn't reused while the late reply can still come
 TEST_F(ProtocolV2Link, LateReplyNeverCreditedToAnotherMessage)
 {
-	auto a = conn.SendMsg(SynthRegRead(0x40));
+	auto a = conn.SendMsg(CtrlrRegRead(0x40));
 	const Header ra = SentHeader(0);
 	EXPECT_EQ(conn.WaitForStatus(a, 1s), Message::Status::TIMEOUT_ON_RXCV);
 
-	auto b = conn.SendMsg(SynthRegRead(0x40));
+	auto b = conn.SendMsg(CtrlrRegRead(0x40));
 	const Header rb = SentHeader(1);
 	EXPECT_NE(rb.seq, ra.seq);
 
@@ -561,8 +561,8 @@ TEST_F(ProtocolV2Link, LateReplyNeverCreditedToAnotherMessage)
 // order, so a request with no reply waits for its full timeout
 TEST_F(ProtocolV2Link, MissingReplyWaitsForItsTimeout)
 {
-	auto a = conn.SendMsg(SynthRegRead(0x40));
-	auto b = conn.SendMsg(SynthRegRead(0x41));
+	auto a = conn.SendMsg(CtrlrRegRead(0x40));
+	auto b = conn.SendMsg(CtrlrRegRead(0x41));
 	SentHeader(0);
 	conn.InjectRx(ReplyTo(SentHeader(1), Status::OK, Value16(1)));
 	ASSERT_EQ(conn.WaitForStatus(b, 1s), Message::Status::RX_OK);
@@ -743,6 +743,187 @@ TEST_F(ProtocolV2Link, InterruptsInReplyStream)
 	EXPECT_TRUE(events.WaitFor(MessageEvents::INTERRUPT_RECEIVED, 3));
 }
 
+// No more than RELAY_MAX_INFLIGHT synth requests are outstanding; controller requests aren't
+//  limited by it (spec §8.2: the controller would otherwise hold them behind a waiting synth request)
+TEST_F(ProtocolV2Link, RelayInflightWindow)
+{
+	ProtocolInfo info;
+	info.valid = true;
+	info.pverMax = Version;
+	info.maxInflight = 4;
+	info.maxPayload = 512;
+	info.relayMaxInflight = 1;
+	info.relayMaxPayload = 64;
+	conn.UseProtocolV2(info);
+
+	auto c1 = conn.SendMsg(CtrlrRegRead(0x10));
+	auto s1 = conn.SendMsg(SynthRegRead(0x20));
+	auto s2 = conn.SendMsg(SynthRegRead(0x21));
+	auto c2 = conn.SendMsg(CtrlrRegRead(0x11));
+
+	ASSERT_TRUE(conn.WaitForSent(2, 1s));
+	std::this_thread::sleep_for(50ms);
+	EXPECT_EQ(conn.SentCount(), 2u) << "second synth request sent while the first is outstanding";
+	EXPECT_EQ(SentHeader(1).target(), Target::SYNTH);
+
+	// A controller reply frees MAX_INFLIGHT room but not the relay window
+	conn.InjectRx(ReplyTo(SentHeader(0), Status::OK, Value16(1)));
+	ASSERT_EQ(conn.WaitForStatus(c1, 1s), Message::Status::RX_OK);
+	std::this_thread::sleep_for(50ms);
+	EXPECT_EQ(conn.SentCount(), 2u);
+
+	conn.InjectRx(ReplyTo(SentHeader(1), Status::OK, Value16(2)));
+	ASSERT_EQ(conn.WaitForStatus(s1, 1s), Message::Status::RX_OK);
+	ASSERT_TRUE(conn.WaitForSent(4, 1s)) << "the next synth request and the controller request behind it";
+	EXPECT_EQ(SentHeader(2).target(), Target::SYNTH);
+	EXPECT_EQ(SentHeader(3).target(), Target::CONTROLLER);
+
+	conn.InjectRx(ReplyTo(SentHeader(3), Status::OK, Value16(4)) + ReplyTo(SentHeader(2), Status::OK, Value16(3)));
+	EXPECT_EQ(conn.WaitForStatus(s2, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(conn.WaitForStatus(c2, 1s), Message::Status::RX_OK);
+}
+
+// RELAY_MAX_INFLIGHT = 0 (no synth at connect) still lets synth requests through, one at a time,
+//  so the controller can answer NO_TARGET
+TEST_F(ProtocolV2Link, ZeroRelayWindowStillSendsSynthRequests)
+{
+	ProtocolInfo info;
+	info.valid = true;
+	info.pverMax = Version;
+	info.maxInflight = 4;
+	info.maxPayload = 512;
+	conn.UseProtocolV2(info);
+
+	auto s = conn.SendMsg(SynthRegRead(0x20));
+	conn.InjectRx(ReplyTo(SentHeader(0), Status::NO_TARGET));
+	EXPECT_EQ(conn.WaitForStatus(s, 1s), Message::Status::RX_ERROR_VALID);
+}
+
+// Synth-target requests wait at least SynthTargetMinTimeout (longer than the controller's relay
+//  timeout), so the controller's TARGET_TIMEOUT arrives first; controller requests keep rxTimeout
+TEST_F(ProtocolV2Link, SynthTargetTimeoutOutlastsRelayTimeout)
+{
+	auto c = conn.SendMsg(CtrlrRegRead(0x10));
+	auto s = conn.SendMsg(SynthRegRead(0x20));
+	ASSERT_TRUE(conn.WaitForSent(2, 1s));
+
+	EXPECT_EQ(conn.WaitForStatus(c, 1s), Message::Status::TIMEOUT_ON_RXCV);
+	std::this_thread::sleep_for(800ms);
+	EXPECT_FALSE(conn.Response(s).Done()) << "synth request timed out before the relay timeout";
+
+	// The controller's TARGET_TIMEOUT at 1 s is delivered to the request
+	const Header rs = SentHeader(1);
+	conn.InjectRx(ReplyTo(rs, Status::TARGET_TIMEOUT));
+	EXPECT_EQ(conn.WaitForStatus(s, 1s), Message::Status::RX_ERROR_VALID);
+	EXPECT_TRUE(conn.Response(s).TxTimeout());
+}
+
+namespace {
+	ProtocolInfo RelayOfOne()
+	{
+		ProtocolInfo info;
+		info.valid = true;
+		info.pverMax = Version;
+		info.maxInflight = 4;
+		info.maxPayload = 512;
+		info.relayMaxInflight = 1;
+		info.relayMaxPayload = 64;
+		return info;
+	}
+}
+
+// BUSY means "not executed, may be retried" (spec §6): the request is resent with a new SEQ and
+//  the caller only sees the final reply
+TEST_F(ProtocolV2Link, BusyIsRetriedWithNewSequenceNumber)
+{
+	auto h = conn.SendMsg(SynthRegRead(0x20));
+	const Header first = SentHeader(0);
+	conn.InjectRx(ReplyTo(first, Status::BUSY));
+
+	const Header again = SentHeader(1);
+	EXPECT_NE(again.seq, first.seq);
+	EXPECT_EQ(again.cmd, first.cmd);
+	EXPECT_EQ(again.addr, first.addr);
+	EXPECT_EQ(again.rdlen, first.rdlen);
+	EXPECT_EQ(conn.FindMessage(h)->getStatus(), Message::Status::SENT);
+
+	// A late duplicate of the BUSY reply can't complete the message
+	conn.InjectRx(ReplyTo(first, Status::BUSY) + ReplyTo(again, Status::OK, Value16(0x1234)));
+	ASSERT_EQ(conn.WaitForStatus(h, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(h), 0x1234);
+}
+
+// The resent request keeps its place: with RELAY_MAX_INFLIGHT = 1 the next synth request (which
+//  the sender is already holding back) goes only after it, and controller requests aren't stuck
+TEST_F(ProtocolV2Link, BusyRetryKeepsRequestOrder)
+{
+	conn.UseProtocolV2(RelayOfOne());
+	auto s1 = conn.SendMsg(SynthRegRead(0x20));
+	auto s2 = conn.SendMsg(SynthRegRead(0x21));
+	const Header r1 = SentHeader(0);
+	std::this_thread::sleep_for(50ms);
+	ASSERT_EQ(conn.SentCount(), 1u);
+
+	conn.InjectRx(ReplyTo(r1, Status::BUSY));
+	const Header r1again = SentHeader(1);
+	EXPECT_EQ(r1again.addr, 0x20u) << "the second synth request overtook the resent first";
+	std::this_thread::sleep_for(50ms);
+	EXPECT_EQ(conn.SentCount(), 2u);
+
+	conn.InjectRx(ReplyTo(r1again, Status::OK, Value16(1)));
+	ASSERT_EQ(conn.WaitForStatus(s1, 1s), Message::Status::RX_OK);
+	const Header r2 = SentHeader(2);
+	EXPECT_EQ(r2.addr, 0x21u);
+	conn.InjectRx(ReplyTo(r2, Status::OK, Value16(2)));
+	ASSERT_EQ(conn.WaitForStatus(s2, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(s1), 1);
+	EXPECT_EQ(Value(s2), 2);
+}
+
+// A controller request queued behind a synth request waiting for its BUSY resend still goes out
+TEST_F(ProtocolV2Link, BusyRetryDoesNotBlockControllerRequests)
+{
+	conn.UseProtocolV2(RelayOfOne());
+	auto s1 = conn.SendMsg(SynthRegRead(0x20));
+	const Header r1 = SentHeader(0);
+	conn.InjectRx(ReplyTo(r1, Status::BUSY));
+	auto c = conn.SendMsg(CtrlrRegRead(0x10));
+
+	ASSERT_TRUE(conn.WaitForSent(3, 1s));
+	for (std::size_t i = 1; i < 3; i++) {
+		const Header r = SentHeader(i);
+		conn.InjectRx(ReplyTo(r, Status::OK, Value16(static_cast<std::uint16_t>(r.addr))));
+	}
+	ASSERT_EQ(conn.WaitForStatus(s1, 1s), Message::Status::RX_OK);
+	ASSERT_EQ(conn.WaitForStatus(c, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(s1), 0x20);
+	EXPECT_EQ(Value(c), 0x10);
+}
+
+// NO_TARGET (synth gone) after BUSY ends the request; it isn't retried
+TEST_F(ProtocolV2Link, NoTargetAfterBusyIsNotRetried)
+{
+	auto h = conn.SendMsg(SynthRegRead(0x20));
+	conn.InjectRx(ReplyTo(SentHeader(0), Status::BUSY));
+	conn.InjectRx(ReplyTo(SentHeader(1), Status::NO_TARGET));
+	EXPECT_EQ(conn.WaitForStatus(h, 1s), Message::Status::RX_ERROR_VALID);
+	EXPECT_TRUE(conn.Response(h).GeneralError());
+	std::this_thread::sleep_for(150ms);
+	EXPECT_EQ(conn.SentCount(), 2u);
+}
+
+// A request still answered BUSY BusyRetryLimit after its first BUSY completes with the error
+TEST_F(ProtocolV2Link, BusyRetryGivesUpAfterLimit)
+{
+	conn.SetResponder([](const Bytes& req) { return CM_TEST::V2Response(req, Status::BUSY); });
+	auto h = conn.SendMsg(SynthRegRead(0x20));
+	EXPECT_EQ(conn.WaitForStatus(h, BusyRetryLimit + 2s), Message::Status::RX_ERROR_VALID);
+	EXPECT_TRUE(conn.Response(h).GeneralError());
+	const auto sent = conn.SentCount();
+	EXPECT_GT(sent, 20u);
+	EXPECT_LE(sent, static_cast<std::size_t>(BusyRetryLimit / BusyRetryDelay) + 2);
+}
+
 // No more than MAX_INFLIGHT requests are outstanding at once
 TEST_F(ProtocolV2Link, MaxInflightWindow)
 {
@@ -857,6 +1038,25 @@ INSTANTIATE_TEST_SUITE_P(AllStatuses, ProtocolV2Status,
 		StatusCase{ Status::UNKNOWN_CMD, Message::Status::RX_ERROR_VALID, Flag::GeneralError },
 		StatusCase{ Status::BAD_ADDR, Message::Status::RX_ERROR_VALID, Flag::GeneralError },
 		StatusCase{ Status::BAD_LEN, Message::Status::RX_ERROR_VALID, Flag::GeneralError },
-		StatusCase{ Status::BUSY, Message::Status::RX_ERROR_VALID, Flag::GeneralError },
+		// BUSY is retried rather than reported: see the BusyRetry tests
 		StatusCase{ Status::GENERAL_ERROR, Message::Status::RX_ERROR_VALID, Flag::GeneralError }),
 	[](const ::testing::TestParamInfo<StatusCase>& info) { return StatusName(static_cast<std::uint8_t>(info.param.status)); });
+
+// Firmware note (spec §9): interrupt format isn't tied to the TCP connection, so a new connection
+//  can receive a stale v2 interrupt before the host has negotiated, while it still parses v1.
+//  SEQ and payload values are picked to contain v1 ID bytes (0x02, 0x05, 0x49).
+class StaleV2InterruptOnV1Link : public CmTest, public ::testing::WithParamInterface<std::uint16_t> {};
+
+TEST_P(StaleV2InterruptOnV1Link, NextV1ReplyStillMatched)
+{
+	auto w = conn.SendMsg(SynthRegWrite(0x10, 0x1234));
+	ASSERT_EQ(conn.WaitForStatus(w, 1s), Message::Status::RX_OK);
+
+	conn.InjectRx(CM_TEST::InterruptFrameV2(GetParam(), 2, { 0x49, 0x05, 0x02, 0x40 }));
+	std::this_thread::sleep_for(20ms);
+	auto h = conn.SendMsg(SynthRegRead(0x10));
+	EXPECT_EQ(conn.WaitForStatus(h, 2s), Message::Status::RX_OK);
+	EXPECT_EQ(ValueOf(h), 0x1234);
+}
+
+INSTANTIATE_TEST_SUITE_P(Seq, StaleV2InterruptOnV1Link, ::testing::Values<std::uint16_t>(0, 1, 0x0205, 0x4905, 0x0549, 0xFFFF));

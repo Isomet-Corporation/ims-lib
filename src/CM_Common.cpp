@@ -112,39 +112,144 @@ namespace iMS {
 	// TCP segment, as some iMS firmware processes only one request frame per received segment.
 	void CM_Common::AwaitCompletionIfSerialised(const std::shared_ptr<Message>& m)
 	{
-		if (!m_serialiseMessages.load()) {
-			// Protocol v2: keep within the device's advertised number of requests in flight
-			AwaitInflightWindow(m);
-			return;
-		}
+		if (!m_serialiseMessages.load()) return;
 
 		// Wake periodically so the sender thread can exit promptly on disconnect.
 		// The RX timeout in HandleTimeoutsAndCleanup() bounds how long this can take.
 		while (DeviceIsOpen && !m->waitForCompletion(std::chrono::milliseconds(50))) {}
 	}
 
-	// Called by the sender thread after transmitting m.  Blocks while the number of requests in
-	// flight is at the device's MAX_INFLIGHT, so at most that many are ever outstanding.
-	void CM_Common::AwaitInflightWindow(const std::shared_ptr<Message>& m)
+	static bool IsSynthTargetV2(const Message& m)
 	{
-		if (!m_protoV2.load()) return;
+		return (m.getSeq() >= 0) && (ProtocolV2::TargetFromV1(m.RequestFields()) == ProtocolV2::Target::SYNTH);
+	}
+
+	// Called by the sender thread before transmitting m.  Blocks while the requests in flight
+	// fill the device's MAX_INFLIGHT window, or, for a synthesiser-target request, while the
+	// synthesiser requests in flight fill RELAY_MAX_INFLIGHT.  Keeping to the relay window
+	// stops the controller holding later requests behind a waiting synth request (spec §8.2).
+	bool CM_Common::AwaitSendWindow(const std::shared_ptr<Message>& m)
+	{
+		if (!m_protoV2.load() || (m->getSeq() < 0)) return true;   // v1 frames (the probe) aren't windowed
 		const int window = m_v2Window.load();
-		if (window <= 0) return;
+		if (window <= 0) return true;
+		// RELAY_MAX_INFLIGHT is 0 when no synth was reachable at connect; the controller then
+		//	answers NO_TARGET at once, so one at a time is enough
+		const int relayWindow = std::max(m_v2RelayWindow.load(), 1);
+		const bool synth = IsSynthTargetV2(*m);
 
 		std::unique_lock<std::mutex> lk{ m_inflightmutex };
-		m_inflight.push_back(m);
-		auto prune = [&]() {
+
+		// A request resent after BUSY kept its place in the windows
+		if (std::find(m_inflight.begin(), m_inflight.end(), m) != m_inflight.end()) {
+			lk.unlock();
+			std::scoped_lock tx{ m_txmutex };
+			if (m_retriesQueued > 0) --m_retriesQueued;
+			return true;
+		}
+
+		for (;;) {
 			m_inflight.erase(std::remove_if(m_inflight.begin(), m_inflight.end(),
 				[](const std::shared_ptr<Message>& x) { return x->isComplete(); }), m_inflight.end());
-		};
-		prune();
-		while (DeviceIsOpen && (m_inflight.size() >= static_cast<std::size_t>(window))) {
-			auto oldest = m_inflight.front();
+
+			std::shared_ptr<Message> blocker;
+			if (m_inflight.size() >= static_cast<std::size_t>(window))
+				blocker = m_inflight.front();
+			else if (synth) {
+				int n = 0;
+				for (const auto& x : m_inflight) {
+					if (IsSynthTargetV2(*x) && (++n == 1)) blocker = x;
+				}
+				if (n < relayWindow) blocker = nullptr;
+			}
+			if (!blocker || !DeviceIsOpen) break;
+
 			lk.unlock();
-			oldest->waitForCompletion(std::chrono::milliseconds(50));
+			{
+				// A request answered BUSY is due to be resent: it goes first, and m goes back in the
+				//	queue behind it (it may be what m is waiting for)
+				std::scoped_lock tx{ m_txmutex };
+				if (m_retriesQueued > 0) {
+					m_queue.insert(m_queue.begin() + static_cast<std::ptrdiff_t>(m_retriesQueued), m);
+					return false;
+				}
+			}
+			blocker->waitForCompletion(std::chrono::milliseconds(50));
 			lk.lock();
-			prune();
 		}
+		m_inflight.push_back(m);
+		return true;
+	}
+
+	// m was answered BUSY (spec §6: not executed, may be retried).  Schedule a resend with a new
+	// SEQ unless it has been answered BUSY for longer than BusyRetryLimit.  Returns false if the
+	// BUSY should be delivered to the caller instead.
+	bool CM_Common::ScheduleBusyRetry(const std::shared_ptr<Message>& m, std::uint16_t seq)
+	{
+		const auto now = HRClock::now();
+		std::scoped_lock tx{ m_txmutex };
+		auto it = m_busySince.emplace(m->getMessageHandle(), now).first;
+		if ((now - it->second) > ProtocolV2::BusyRetryLimit) {
+			m_busySince.erase(it);
+			return false;
+		}
+		ReleaseSeq(seq);
+		m->setStatus(Message::Status::UNSENT);
+		m_busyRetries.push_back({ m, now + ProtocolV2::BusyRetryDelay });
+		return true;
+	}
+
+	// Parser thread: put requests whose BUSY retry delay has passed at the front of the send queue,
+	// oldest first, each with a new SEQ
+	void CM_Common::ServiceBusyRetries()
+	{
+		bool queued = false;
+		{
+			std::scoped_lock tx{ m_txmutex };
+			for (auto it = m_busySince.begin(); it != m_busySince.end();) {
+				auto m = m_msgRegistry.findMessage(it->first);
+				if (!m || m->isComplete()) it = m_busySince.erase(it);
+				else ++it;
+			}
+			if (m_busyRetries.empty()) return;
+
+			const auto now = HRClock::now();
+			std::vector<std::shared_ptr<Message>> due;
+			m_busyRetries.erase(std::remove_if(m_busyRetries.begin(), m_busyRetries.end(), [&](const BusyRetry& r) {
+				if (r.due > now) return false;
+				due.push_back(r.msg);
+				return true;
+			}), m_busyRetries.end());
+			std::sort(due.begin(), due.end(), [](const std::shared_ptr<Message>& a, const std::shared_ptr<Message>& b) {
+				return a->getMessageHandle() < b->getMessageHandle();
+			});
+
+			for (auto it = due.rbegin(); it != due.rend(); ++it) {
+				const auto& m = *it;
+				std::uint16_t seq;
+				if (!AllocateSeq(m, seq)) {
+					BOOST_LOG_SEV(lg::get(), sev::error) << "Msg (" << m->getMessageHandle() << "): no free sequence number to resend after BUSY";
+					m->setStatus(Message::Status::SEND_ERROR);
+					continue;
+				}
+				m->setSeq(seq);
+				m->SetWireStream(ProtocolV2::EncodeRequest(m->RequestFields(), m->RequestPayload(), seq));
+				m_queue.push_front(m);
+				++m_retriesQueued;
+				queued = true;
+				BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << m->getMessageHandle() << "): resending after BUSY as SEQ " << seq;
+			}
+		}
+		if (queued) m_txcond.notify_one();
+	}
+
+	std::chrono::milliseconds CM_Common::ResponseTimeout(const Message& m) const
+	{
+		// v2 synth-target requests: outlast the controller's relay timeout so that its
+		//	TARGET_TIMEOUT answer arrives before the host gives up (spec §8.4)
+		if (IsSynthTargetV2(m))
+			return std::max(rxTimeout, ProtocolV2::SynthTargetMinTimeout);
+		return rxTimeout;
 	}
 
 	// --- Protocol selection -----------------------------------------------------------------
@@ -176,6 +281,7 @@ namespace iMS {
 	{
 		m_protoV2.store(false);
 		m_v2Window.store(0);
+		m_v2RelayWindow.store(0);
 
 		if (static_cast<ProtocolPreference>(m_protocolPref.load()) != ProtocolPreference::AUTO) {
 			BOOST_LOG_SEV(lg::get(), sev::debug) << "Message protocol: v1 (set by preference)";
@@ -212,6 +318,7 @@ namespace iMS {
 		m_protoInfo = info;
 		m_v2MaxEncoded = ProtocolV2::MaxEncodedLen(std::max(info.maxPayload, info.relayMaxPayload));
 		m_v2Window.store(info.maxInflight);
+		m_v2RelayWindow.store(info.relayMaxInflight);
 		{
 			// Start at a random SEQ so a stale reply from an earlier session can't match
 			std::scoped_lock lk{ m_seqmutex };
@@ -226,6 +333,7 @@ namespace iMS {
 	{
 		m_protoV2.store(false);
 		m_v2Window.store(0);
+		m_v2RelayWindow.store(0);
 		{
 			std::scoped_lock lk{ m_seqmutex };
 			m_seqMap.clear();
@@ -233,6 +341,13 @@ namespace iMS {
 		{
 			std::scoped_lock lk{ m_inflightmutex };
 			m_inflight.clear();
+		}
+		{
+			std::scoped_lock tx{ m_txmutex };
+			for (auto& r : m_busyRetries) r.msg->setStatus(Message::Status::CANCELLED);
+			m_busyRetries.clear();
+			m_busySince.clear();
+			m_retriesQueued = 0;
 		}
 		m_lastIntrSeq = -1;
 	}
@@ -307,7 +422,7 @@ namespace iMS {
 				}
 
 				m_msgRegistry.addMessage(hnd, m);
-				m_queue.push(m);
+				m_queue.push_back(m);
 			}
 			// Notify Worker
 			m_txcond.notify_one();
@@ -759,6 +874,16 @@ namespace iMS {
                 << "): response in protocol version " << static_cast<int>(hdr.pver);
         }
 
+        if ((hdr.pver == Version) && (hdr.status == static_cast<std::uint8_t>(Status::BUSY))) {
+            if (ScheduleBusyRetry(m, hdr.seq)) {
+                BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                    << "): BUSY, will resend: " << desc;
+                return;
+            }
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): still BUSY " << ProtocolV2::BusyRetryLimit.count() << " ms after the first BUSY; giving up";
+        }
+
         if (hdr.status != static_cast<std::uint8_t>(Status::OK)) {
             BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
                 << "): device status " << StatusName(hdr.status);
@@ -842,7 +967,7 @@ namespace iMS {
             if (m->getStatus() == Message::Status::SENT ||
                 m->getStatus() == Message::Status::RX_PARTIAL)
             {
-                if (m->TimeElapsed() > rxTimeout)
+                if (m->TimeElapsed() > ResponseTimeout(*m))
                 {
                     m->setStatus(Message::Status::TIMEOUT_ON_RXCV);
                     LogNotifyEvent(sev::warning, m, "Msg RX Timeout",
@@ -866,7 +991,7 @@ namespace iMS {
         // Stop waiting for late responses that haven't arrived
         for (auto it = m_lateWaiting.begin(); it != m_lateWaiting.end();)
         {
-            if (it->second->TimeElapsed() > (rxTimeout + lateResponseTimeout)) {
+            if (it->second->TimeElapsed() > (ResponseTimeout(*it->second) + lateResponseTimeout)) {
                 BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << it->first << "): stopped waiting for late response";
                 it = m_lateWaiting.erase(it);
             }
@@ -875,6 +1000,7 @@ namespace iMS {
 
         // Protocol v2: free the sequence numbers of messages that can no longer get a response
         ReleaseCompletedSeqs();
+        ServiceBusyRetries();
     }
 
     // Parse the bytes committed to a message: a frame routed from the receive stream, or a buffer

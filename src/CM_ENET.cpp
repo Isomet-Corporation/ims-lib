@@ -826,7 +826,7 @@ static std::string logErrorString(int err = INT_MAX) {
 
 			// Clear Message Lists
 			m_msgRegistry.clear();
-			while (!m_queue.empty()) m_queue.pop();
+			while (!m_queue.empty()) m_queue.pop_front();
 			//while (!pImpl->m_rxBuf.empty()) pImpl->m_rxBuf.pop_front();
 
             {
@@ -974,8 +974,11 @@ static std::string logErrorString(int err = INT_MAX) {
                 if (!DeviceIsOpen) break;
 
                 m = m_queue.front();
-                m_queue.pop();  // delete from queue
+                m_queue.pop_front();  // delete from queue
             }
+
+            // Protocol v2: wait for room in the device's in-flight windows
+            if (!AwaitSendWindow(m)) continue;
 
             //std::shared_ptr<CM_ENET::MsgContext> inContext = std::make_shared<CM_ENET::MsgContext>();
             //inContext->handle = m->getMessageHandle();

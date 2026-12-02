@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <thread>
 #include <memory>
+#include <deque>
 #include <queue>
 #include <array>
 #include <variant>
@@ -98,6 +99,11 @@ namespace iMS {
 		//	automatic choice), 0 = off, 1 = on.  Takes precedence over the automatic choice.
 		std::atomic<int> m_serialiseOverride{ -1 };
 		void AwaitCompletionIfSerialised(const std::shared_ptr<Message>& m);
+		// Protocol v2: called by each MessageSender before it transmits m.  Blocks until m fits
+		//	within the device's MAX_INFLIGHT window and, for a synthesiser-target request, its
+		//	RELAY_MAX_INFLIGHT window.  Returns false if m was put back in the queue because a
+		//	request answered BUSY is due to be resent first: the sender then takes the next one.
+		bool AwaitSendWindow(const std::shared_ptr<Message>& m);
 
         struct DefaultPolicy {
             DefaultPolicy(uint32_t _addr, int _index) : addr(_addr), index(_index) {}
@@ -153,7 +159,7 @@ namespace iMS {
 		// Message Sending Thread
 		std::chrono::milliseconds sendTimeout;
 		std::thread senderThread;
-		std::queue<std::shared_ptr<Message>> m_queue;
+		std::deque<std::shared_ptr<Message>> m_queue;
 		mutable std::mutex m_txmutex;
 		std::condition_variable m_txcond;
 		virtual void MessageSender() = 0;
@@ -259,8 +265,11 @@ namespace iMS {
         ProtocolV2::ProtocolInfo m_protoInfo;
         // Largest COBS-encoded frame accepted from the device (bytes between delimiters)
         std::size_t m_v2MaxEncoded{ 0 };
-        // MAX_INFLIGHT advertised by the device (sender thread reads it)
+        // MAX_INFLIGHT and RELAY_MAX_INFLIGHT advertised by the device (sender thread reads them)
         std::atomic<int> m_v2Window{ 0 };
+        std::atomic<int> m_v2RelayWindow{ 0 };
+        // How long to wait for m's response before it times out
+        std::chrono::milliseconds ResponseTimeout(const Message& m) const;
 
         // Sequence numbers in use: outstanding, or waiting for a late response.  SendMsg allocates
         //  under m_txmutex; the parser thread looks up and releases.
@@ -272,10 +281,24 @@ namespace iMS {
         void ReleaseSeq(std::uint16_t seq);
         void ReleaseCompletedSeqs();
 
-        // Requests in flight, for the MAX_INFLIGHT window (sender thread)
+        // Requests in flight, for the MAX_INFLIGHT / RELAY_MAX_INFLIGHT windows (sender thread)
         std::mutex m_inflightmutex;
         std::deque<std::shared_ptr<Message>> m_inflight;
-        void AwaitInflightWindow(const std::shared_ptr<Message>& m);
+
+        // Requests answered BUSY, waiting to be resent (guarded by m_txmutex).  A request keeps its
+        //  place in m_inflight while it waits, and is resent from the front of m_queue, so later
+        //  requests don't overtake it.
+        struct BusyRetry {
+            std::shared_ptr<Message> msg;
+            HRClock::time_point due;
+        };
+        std::vector<BusyRetry> m_busyRetries;
+        // When each message waiting or resent after BUSY was first answered BUSY
+        std::map<MessageHandle, HRClock::time_point> m_busySince;
+        // Resent requests at the front of m_queue, not yet taken by the sender
+        std::size_t m_retriesQueued{ 0 };
+        bool ScheduleBusyRetry(const std::shared_ptr<Message>& m, std::uint16_t seq);
+        void ServiceBusyRetries();
 
         int m_lastIntrSeq{ -1 };
         void ResetProtocolState();
