@@ -328,10 +328,12 @@ namespace iMS::hil {
 
 		EXPECT_NE(v1.clockMode, -1);
 		EXPECT_EQ(v1.clockMode, v2.clockMode);
-		EXPECT_EQ(v1.clockStatus, v2.clockStatus);
-		// The reference frequency is a measurement (it varies by tens of kHz between reads), so it
-		// is only reported
+		// The reference status and frequency are live measurements of the reference input (the
+		// frequency varies by tens of kHz between reads, and status bits such as 8 come and go with
+		// no reference connected), so they are only reported
+		std::cout << "  clock reference status: v1 " << v1.clockStatus << ", v2 " << v2.clockStatus << "\n";
 		std::cout << "  clock reference frequency: v1 " << v1.clockFreq << " Hz, v2 " << v2.clockFreq << " Hz\n";
+		EXPECT_NE(v2.clockStatus, -1) << "no clock reference status under v2";
 		EXPECT_GE(v2.clockFreq, 0.0);
 		EXPECT_NEAR(v1.synthHours, v2.synthHours, 1.0);
 		EXPECT_EQ(v1.compScope, v2.compScope);

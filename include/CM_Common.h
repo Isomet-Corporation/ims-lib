@@ -88,7 +88,16 @@ namespace iMS {
 		bool ProtocolV2Active() const { return m_protoV2.load(); }
 		ProtocolV2::ProtocolInfo NegotiatedProtocolInfo() const;
 
+		// True once the transport has found the current connection closed or reset by the device or
+		//	the network.  Open() stays true until Disconnect(), which the application must still call.
+		bool ConnectionLost() const { return m_connLost.load(); }
+
 	protected:
+		// Called by a transport's receive thread when the connection is gone.  Logs it and raises
+		//	MessageEvents::CONNECTION_LOST, once per connection.
+		void ReportConnectionLost(const std::string& why);
+		std::atomic<bool> m_connLost{ false };
+
 		// Protocol v2 needs responses to arrive in the shared receive stream (m_rxCharQueue).
 		//	Connection types that deliver responses to messages directly return false.
 		virtual bool SupportsProtocolV2() const { return true; }

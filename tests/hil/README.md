@@ -47,8 +47,8 @@ The suite does both black-box and white-box testing, in one executable.
 | `PublicApiCrossProtocol` | `hil_public_api.cpp` | black | The same answers under v1 and v2 |
 | `Hil/PublicBulk.*/V1,V2` | `hil_public_bulk.cpp` | black | Compensation table download and verify, image download, verify and erase, tone buffer download (`--ims-allow-writes`) |
 | `FirmwareV2.*`, `FirmwareV2Synth.*` | `hil_wire_v2.cpp` | white | The firmware against the v2 spec, over a raw TCP connection: PINFO, the spec test vector, framing errors, every status code, payload and address limits, v1 and v2 on one link, MAX_INFLIGHT, synth relay, reconnections, round-trip times, soak |
-| `Hil/LibraryLink.*/V1,V2`, `LibraryLinkConnections` | `hil_library_link.cpp` | white | The library's connection code over the real link: negotiation, pipelined and multi-threaded requests checked for misattributed replies, reconnects alternating protocols, v1/v2 throughput |
-| `Hil/Interactive.*/V1,V2` | `hil_interactive.cpp` | white | Network cable unplugged during traffic (no misattributed replies; traffic resumes or a new connection works); connecting while unplugged fails cleanly, then works once replugged |
+| `Hil/LibraryLink.*/V1,V2`, `LibraryLinkConnections` | `hil_library_link.cpp` | white | The library's connection code over the real link: negotiation, pipelined and multi-threaded requests checked for misattributed replies, reconnects alternating protocols, a second client taking over the device (the library reports `CONNECTION_LOST`), v1/v2 throughput |
+| `Hil/Interactive.*/V1,V2` | `hil_interactive.cpp` | white | Network cable unplugged during traffic (no misattributed replies; traffic resumes, or the library reports `CONNECTION_LOST` and a new connection works); connecting while unplugged fails cleanly, then works once replugged |
 
 **Why both.** The black-box tests include only the installed public headers, so they test the
 library as an application uses it. They run under both protocols, so they also show that v2

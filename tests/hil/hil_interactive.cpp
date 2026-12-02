@@ -9,8 +9,10 @@
 // while the link is down, and the system can be used again once it is back.
 
 #include "HilConfig.h"
+#include "HilEvents.h"
 #include "HilInternals.h"
 #include "HilSystem.h"
+#include "MessageEvent.h"
 
 #include <gtest/gtest.h>
 
@@ -60,6 +62,8 @@ namespace iMS::hil {
 	{
 		const auto known = ReadKnown();
 		ASSERT_EQ(known.size(), 2u);
+		EventLog lostLog;
+		Conn()->MessageEventSubscribe(MessageEvents::CONNECTION_LOST, &lostLog);
 
 		std::atomic<bool> stop{ false };
 		std::atomic<int> ok{ 0 }, failed{ 0 }, wrong{ 0 };
@@ -81,13 +85,22 @@ namespace iMS::hil {
 		const auto end = std::chrono::steady_clock::now() + 20s;
 		while (ok.load() == okAtReplug && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(100ms);
 		const bool resumed = ok.load() > okAtReplug;
+		// If the connection didn't survive, the host's TCP gives it up within about 20 s of the
+		// unplug (Windows: 5 retransmissions), and the library must say so
+		const bool lost = resumed ? (lostLog.Count(MessageEvents::CONNECTION_LOST) > 0)
+			: lostLog.WaitFor(MessageEvents::CONNECTION_LOST, 1, 30s);
 		stop = true;
 		traffic.join();
+		Conn()->MessageEventUnsubscribe(MessageEvents::CONNECTION_LOST, &lostLog);
 
 		std::cout << "  " << ok << " OK, " << failed << " failed, " << wrong << " wrong value; traffic "
-			<< (resumed ? "resumed on the same connection" : "did not resume on the same connection") << "\n";
+			<< (resumed ? "resumed on the same connection" : "did not resume on the same connection")
+			<< "; connection " << (lost ? "reported lost" : "not reported lost") << "\n";
 		EXPECT_EQ(wrong.load(), 0) << "a reply was credited to the wrong request";
 		EXPECT_GT(failed.load(), 0) << "no request failed: was the cable unplugged?";
+		EXPECT_NE(resumed, lost) << (resumed ? "traffic resumed, but the connection was reported lost"
+			: "traffic stopped, but the library never reported the connection lost");
+		EXPECT_LE(lostLog.Count(MessageEvents::CONNECTION_LOST), 1) << "reported more than once";
 
 		// Whatever happened to the old connection, a new one works
 		std::string why;

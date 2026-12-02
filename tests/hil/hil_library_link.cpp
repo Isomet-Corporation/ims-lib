@@ -6,12 +6,16 @@
 // is known, so a reply credited to the wrong request is detected.
 
 #include "HilConfig.h"
+#include "HilEvents.h"
 #include "HilInternals.h"
 #include "HilSystem.h"
+#include "RawLink.h"
+#include "MessageEvent.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <iostream>
 #include <map>
 #include <random>
 #include <thread>
@@ -211,6 +215,64 @@ namespace iMS::hil {
 			ASSERT_TRUE(ReplyOk(r));
 			EXPECT_EQ(r.Payload<std::vector<std::uint16_t>>().at(0), ProtocolV2::InfoMagic);
 		}
+		HilSystem::Get().Disconnect();
+	}
+
+	// A second client connects while the library is connected.  Spec section 9: one Ethernet client
+	// at a time, the newest taking over; the old connection is reset, and the new one receives only
+	// replies to its own requests.  The library must report CONNECTION_LOST once, its requests must
+	// fail rather than hang, and a new library connection must then work.
+	TEST(LibraryLinkConnections, SecondClientConnects)
+	{
+		std::string why;
+		ASSERT_TRUE(HilSystem::Get().Connect(Protocol::V1, why)) << why;
+		EventLog log;
+		Conn()->MessageEventSubscribe(MessageEvents::CONNECTION_LOST, &log);
+		ASSERT_TRUE(ReplyOk(Conn()->SendMsgBlocking(RegRead(HostReport::Actions::CTRLR_REG, 0))));
+		EXPECT_FALSE(Conn()->ConnectionLost());
+
+		{
+			RawLink other;
+			ASSERT_TRUE(other.Connect(HilSystem::Get().DeviceIp())) << other.Error();
+			const auto t0 = std::chrono::steady_clock::now();
+			const bool lost = log.WaitFor(MessageEvents::CONNECTION_LOST, 1, 2s);
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+			std::cout << "  library connection " << (lost ? "reset by the device" : "kept open by the device")
+				<< " when another client connected" << (lost ? " (reported " + std::to_string(ms) + " ms after the connect returned)" : "") << "\n";
+			EXPECT_TRUE(lost) << "the first client's connection wasn't reset (or the library didn't report it)";
+
+			// The second client's requests are answered on its own connection
+			// alone, then each just after a request from the library on the first connection (the
+			// device has been seen to send the reply on the first connection then)
+			int answered = 0, answeredInterleaved = 0;
+			for (int i = 0; i < 5; i++) {
+				RxFrame f;
+				if (other.TransactV1(V1RegRead(HostReport::Actions::CTRLR_REG, 0), f, 2000ms)) answered++;
+			}
+			for (int i = 0; i < 5; i++) {
+				Conn()->SendMsg(RegRead(HostReport::Actions::CTRLR_REG, 0));
+				RxFrame f;
+				if (other.TransactV1(V1RegRead(HostReport::Actions::CTRLR_REG, 0), f, 2000ms)) answeredInterleaved++;
+			}
+			std::cout << "  second client's requests answered on its connection: " << answered << "/5 alone, "
+				<< answeredInterleaved << "/5 interleaved with the first client's\n";
+			EXPECT_EQ(answered, 5) << "the second client's requests went unanswered on its connection"
+				" (answered on the first connection, or not at all)";
+			EXPECT_EQ(answeredInterleaved, 5) << "the second client's requests went unanswered on its connection"
+				" when the first client also sent (answered on the first connection, or not at all)";
+
+			if (lost) {
+				EXPECT_TRUE(Conn()->ConnectionLost());
+				EXPECT_EQ(log.Count(MessageEvents::CONNECTION_LOST), 1) << "reported more than once";
+				// Requests on the lost connection fail rather than hang
+				EXPECT_FALSE(ReplyOk(Conn()->SendMsgBlocking(RegRead(HostReport::Actions::CTRLR_REG, 0))));
+			}
+		}
+		Conn()->MessageEventUnsubscribe(MessageEvents::CONNECTION_LOST, &log);
+
+		ASSERT_TRUE(HilSystem::Get().Connect(Protocol::V1, why)) << why;
+		EXPECT_FALSE(Conn()->ConnectionLost());
+		EXPECT_TRUE(ReplyOk(Conn()->SendMsgBlocking(RegRead(HostReport::Actions::CTRLR_REG, 0))));
 		HilSystem::Get().Disconnect();
 	}
 

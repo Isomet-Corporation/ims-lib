@@ -46,6 +46,12 @@ namespace iMS {
 			MEMORY_TRANSFER_NOT_IDLE,
 			MEMORY_TRANSFER_COMPLETE,
 			MEMORY_TRANSFER_ERROR,
+			// The device closed or reset the connection, or the network dropped it.  Requests fail
+			//	until the application disconnects and connects again.  On Ethernet the device serves
+			//	one client at a time and resets the previous connection when another client connects,
+			//	so don't reconnect automatically in a loop: two applications would keep taking the
+			//	system from each other.
+			CONNECTION_LOST,
 			Count
 		};
 	};

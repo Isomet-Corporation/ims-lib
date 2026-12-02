@@ -818,7 +818,27 @@ static std::string logErrorString(int err = INT_MAX) {
 				}
 
 
+			// Keep retransmitting for longer before the host's TCP gives the connection up.  The
+			// default (Windows: about 19 s after the first unacknowledged segment, its last
+			// retransmission at about 9.5 s) is too short for the device to recover from a cable
+			// pull of a few seconds.  Requests still time out as usual meanwhile; only the
+			// CONNECTION_LOST report for a connection that is really dead comes later.
+			{
+				constexpr unsigned int MaxRetransmitSec = 30;
+#if defined(WIN32) && defined(TCP_MAXRT)
+				DWORD maxrt = MaxRetransmitSec;
+				if (setsockopt(pImpl->msgSock, IPPROTO_TCP, TCP_MAXRT, (const char*)&maxrt, sizeof(maxrt)) != 0)
+					BOOST_LOG_SEV(lg::get(), sev::warning) << "setsockopt (TCP_MAXRT): " << logErrorString() << std::endl;
+#elif defined(TCP_USER_TIMEOUT)
+				unsigned int userTimeoutMs = MaxRetransmitSec * 1000;
+				if (setsockopt(pImpl->msgSock, IPPROTO_TCP, TCP_USER_TIMEOUT, (const void*)&userTimeoutMs, sizeof(userTimeoutMs)) != 0)
+					BOOST_LOG_SEV(lg::get(), sev::warning) << "setsockopt (TCP_USER_TIMEOUT): " << logErrorString() << std::endl;
+#endif
+			}
+
 			DeviceIsOpen = true;
+			m_connLost.store(false);
+			m_status.store(_ConnectionStatus::UNKNOWN);
 			pImpl->conn_string = serial;
 
 			// Save the IP address of the connected server
@@ -1086,7 +1106,12 @@ static std::string logErrorString(int err = INT_MAX) {
                         #ifndef MSG_EOR
                         #define MSG_EOR 0
                         #endif
-                        ret = send(pImpl->msgSock, (const void *)&outContext->Buffer->at(outContext->BytesXfer), (outContext->bufLen-outContext->BytesXfer), MSG_EOR);
+                        // MSG_NOSIGNAL: a send on a connection the device has reset fails with EPIPE
+                        // instead of raising SIGPIPE, which would end the application
+                        #ifndef MSG_NOSIGNAL
+                        #define MSG_NOSIGNAL 0
+                        #endif
+                        ret = send(pImpl->msgSock, (const void *)&outContext->Buffer->at(outContext->BytesXfer), (outContext->bufLen-outContext->BytesXfer), MSG_EOR | MSG_NOSIGNAL);
                         err = errno;
 
                         if (0 > ret) {
@@ -1098,7 +1123,9 @@ static std::string logErrorString(int err = INT_MAX) {
 
                             }
                         }
-                        outContext->BytesXfer += ret;
+                        else {
+                            outContext->BytesXfer += ret;
+                        }
                     }
                 }
 
@@ -1116,40 +1143,41 @@ static std::string logErrorString(int err = INT_MAX) {
 	{
 		char szBuffer[CM_ENET::MsgContext::MaxPacketSize];
 		fd_set Read;
-		int lastRet = 0;
-
-		TIMEVAL Timeout;
-		Timeout.tv_sec = 0;
-		Timeout.tv_usec = 250000;
 
 		while (DeviceIsOpen == true)
 		{
+			// select() may update the timeout to the time remaining (Linux), so set it every time
+			TIMEVAL Timeout;
+			Timeout.tv_sec = 0;
+			Timeout.tv_usec = 250000;
 			FD_ZERO(&Read);
 			FD_SET(pImpl->msgSock, &Read);
 			select(pImpl->msgSock+1, &Read, NULL, NULL, &Timeout);
 			if (FD_ISSET(pImpl->msgSock, &Read)) {
 				// Receive any bytes present in socket
-				//{
-				//std::unique_lock<std::mutex> lck{ pImpl->m_rxBufmutex };
-				//pImpl->m_rxBufcond.wait_for(lck, std::chrono::milliseconds(25));
-
-				// Receive any bytes present in socket
 				int ret = recv(pImpl->msgSock, szBuffer, CM_ENET::MsgContext::MaxPacketSize, 0);
 #ifdef WIN32
 				int err = WSAGetLastError();
-				if ((ret == SOCKET_ERROR) && (WSAEWOULDBLOCK != err))
+				const bool transient = (err == WSAEWOULDBLOCK) || (err == WSAEINTR);
 #else
 				int err = errno;
-				if ((ret == -1) && (EWOULDBLOCK != err))
+				const bool transient = (err == EWOULDBLOCK) || (err == EAGAIN) || (err == EINTR);
 #endif
-				{
-					// Handle Error
-					if (lastRet != ret) {
-						// Only log once
-						BOOST_LOG_SEV(lg::get(), sev::error) << "Receive Error (recv): " <<  logErrorString(err) << " (" << err << ")";
-					}
+				if (ret == 0) {
+					// The device closed the connection.  The socket now always selects as readable,
+					// so stop reading: the application must disconnect and connect again.
+					ReportConnectionLost("the device closed the connection");
+					break;
 				}
-				else if (ret > 0) {
+				else if (ret < 0) {
+					if (transient) continue;
+					// Reset by the device, or aborted by the host's TCP after too many retransmissions
+					std::ostringstream why;
+					why << "receive error " << logErrorString(err) << " (" << err << ")";
+					ReportConnectionLost(why.str());
+					break;
+				}
+				else {
                     {
                         std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
                         m_rxCharQueue.insert(m_rxCharQueue.end(), szBuffer, szBuffer + ret);
@@ -1163,7 +1191,6 @@ static std::string logErrorString(int err = INT_MAX) {
 					// Signal Parser thread
 					m_rxcond.notify_one();
 				}
-				lastRet = ret;
 			}
 		}
 	}
@@ -1312,6 +1339,8 @@ static std::string logErrorString(int err = INT_MAX) {
 					BOOST_LOG_SEV(lg::get(), sev::error) << "Interrupt Select Error (recv): " << logErrorString(err) << std::endl;
 					errorLogged = true;
 				}
+				// select() fails at once while the error lasts: don't spin
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			}
 			else if (rc == 0) {
 				// Timeout
@@ -1323,17 +1352,21 @@ static std::string logErrorString(int err = INT_MAX) {
 					int ret = recv(pImpl->intrSock, (char*)&interruptData[0], 64, 0);
 #ifdef WIN32
 					int err = WSAGetLastError();
-					if ((ret == SOCKET_ERROR) && (WSAEWOULDBLOCK != err))
+					const bool transient = (err == WSAEWOULDBLOCK) || (err == WSAEINTR);
 #else
 					int err = errno;
-					if ((ret == -1) && (EWOULDBLOCK != err))
+					const bool transient = (err == EWOULDBLOCK) || (err == EAGAIN) || (err == EINTR);
 #endif
+					if ((ret == 0) || ((ret < 0) && !transient))
 					{
-						// Handle Error
-						if (!errorLogged) {
+						// Closed or reset: the socket now always selects as readable, so stop
+						// reading it.  The message connection reports whether the link is lost.
+						if (ret == 0) {
+							BOOST_LOG_SEV(lg::get(), sev::warning) << "Interrupt connection closed by the device" << std::endl;
+						} else {
 							BOOST_LOG_SEV(lg::get(), sev::error) << "Interrupt Receive Error (recv): " << logErrorString(err) << " (" << err << ")" << std::endl;
-							errorLogged = true;
 						}
+						break;
 					}
 					else if (ret > 0) {
 						std::shared_ptr<Message> m = std::make_shared<Message>(HostReport());

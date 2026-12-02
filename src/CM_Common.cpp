@@ -99,6 +99,14 @@ namespace iMS {
 		return DeviceIsOpen;
 	}
 
+	void CM_Common::ReportConnectionLost(const std::string& why)
+	{
+		if (m_connLost.exchange(true)) return;
+		m_status.store(_ConnectionStatus::LOST);
+		BOOST_LOG_SEV(lg::get(), sev::error) << "Connection lost: " << why;
+		mMsgEvent.Trigger<int>(this, MessageEvents::CONNECTION_LOST, 0);
+	}
+
 	void CM_Common::SetMessageSerialisation(bool enable)
 	{
 		m_serialiseOverride.store(enable ? 1 : 0);
