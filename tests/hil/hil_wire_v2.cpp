@@ -600,6 +600,68 @@ namespace iMS::hil {
 		ExpectReply(Transact(CtrlrRegReadV2(1210, 0)), 1210, Status::OK);
 	}
 
+	// v1 clients are affected the same way (spec section 9)
+	TEST_F(FirmwareV2, NewConnectionStartsCleanV1)
+	{
+		Bytes all;
+		for (std::uint16_t r : { 0, 5, 6 }) {
+			const Bytes fr = V1RegRead(HostReport::Actions::CTRLR_REG, r).SerialStream();
+			all.insert(all.end(), fr.begin(), fr.end());
+		}
+		ASSERT_TRUE(link.Send(all));
+		link.Close();
+		std::this_thread::sleep_for(200ms);
+		ASSERT_TRUE(link.Connect(HilSystem::Get().DeviceIp()));
+		RxFrame stale;
+		EXPECT_FALSE(link.Receive(stale, 500ms)) << "stale reply from the previous connection: " << stale.Describe();
+		// The new client's first request is answered with its own register
+		EXPECT_EQ(ReadV1(HostReport::Actions::CTRLR_REG, 7, 2), std::vector<std::uint16_t>{ ctrlrRegs[7] });
+	}
+
+	// A request half received when the connection closes must not swallow the next client's first
+	// request.  The new client's request is v1, so it has no opening delimiter to resync on.
+	TEST_F(FirmwareV2, HalfV2RequestAtCloseIsDiscarded)
+	{
+		const Bytes fr = ProtocolV2::BuildFrame(CtrlrRegReadV2(1220, 0), {});
+		ASSERT_TRUE(link.Send(Bytes(fr.begin(), fr.begin() + fr.size() / 2)));
+		link.Close();
+		std::this_thread::sleep_for(200ms);
+		ASSERT_TRUE(link.Connect(HilSystem::Get().DeviceIp()));
+		EXPECT_EQ(ReadV1(HostReport::Actions::CTRLR_REG, 0, 2), std::vector<std::uint16_t>{ ctrlrRegs[0] })
+			<< "the first request on the new connection went unanswered";
+		ExpectReply(Transact(CtrlrRegReadV2(1221, 0)), 1221, Status::OK);
+	}
+
+	TEST_F(FirmwareV2, HalfV1RequestAtCloseIsDiscarded)
+	{
+		const Bytes fr = V1RegRead(HostReport::Actions::CTRLR_REG, 0).SerialStream();
+		ASSERT_TRUE(link.Send(Bytes(fr.begin(), fr.begin() + fr.size() / 2)));
+		link.Close();
+		std::this_thread::sleep_for(200ms);
+		ASSERT_TRUE(link.Connect(HilSystem::Get().DeviceIp()));
+		EXPECT_EQ(ReadV1(HostReport::Actions::CTRLR_REG, 5, 2), std::vector<std::uint16_t>{ ctrlrRegs[5] })
+			<< "the first request on the new connection went unanswered or got the wrong reply";
+	}
+
+	// Synthesiser replies that arrive after the close go nowhere, under either protocol
+	TEST_F(FirmwareV2Synth, NewConnectionStartsCleanRelayed)
+	{
+		Bytes all;
+		for (int i = 0; i < 2; i++) {
+			const Bytes v2 = ProtocolV2::BuildFrame(SynthRegReadV2(static_cast<std::uint16_t>(1230 + i), 0), {});
+			const Bytes v1 = V1RegRead(HostReport::Actions::SYNTH_REG, 0).SerialStream();
+			all.insert(all.end(), v2.begin(), v2.end());
+			all.insert(all.end(), v1.begin(), v1.end());
+		}
+		ASSERT_TRUE(link.Send(all));
+		link.Close();
+		ASSERT_TRUE(link.Connect(HilSystem::Get().DeviceIp()));
+		RxFrame stale;
+		EXPECT_FALSE(link.Receive(stale, 1500ms)) << "stale reply from the previous connection: " << stale.Describe();
+		ExpectReply(Transact(SynthRegReadV2(1240, 0)), 1240, Status::OK);
+		EXPECT_EQ(ReadV1(HostReport::Actions::SYNTH_REG, 0, 2), std::vector<std::uint16_t>{ synthRegs[0] });
+	}
+
 	TEST_F(FirmwareV2, ManyReconnections)
 	{
 		for (int i = 0; i < 20; i++) {
