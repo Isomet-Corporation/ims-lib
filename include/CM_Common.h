@@ -83,13 +83,17 @@ namespace iMS {
 		void SetProtocolPreference(ProtocolPreference pref);
 		void NegotiateProtocol();
 
+		// Protocol chosen for the current connection, and the device's protocol info block when it
+		//	is v2 (default-constructed, valid == false, on v1).  For tests and diagnostics.
+		bool ProtocolV2Active() const { return m_protoV2.load(); }
+		ProtocolV2::ProtocolInfo NegotiatedProtocolInfo() const;
+
 	protected:
 		// Protocol v2 needs responses to arrive in the shared receive stream (m_rxCharQueue).
 		//	Connection types that deliver responses to messages directly return false.
 		virtual bool SupportsProtocolV2() const { return true; }
 		// Switch the current connection to protocol v2 with the device's advertised limits
 		void EnableProtocolV2(const ProtocolV2::ProtocolInfo& info);
-		bool ProtocolV2Active() const { return m_protoV2.load(); }
 
 		// Message serialisation (one request in flight at a time).  Off by default; connection
 		//	types that need it enable it (CM_ETH decides per device on Connect) and call

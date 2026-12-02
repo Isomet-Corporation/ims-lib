@@ -328,6 +328,11 @@ namespace iMS {
 		m_protoV2.store(true);
 	}
 
+	ProtocolV2::ProtocolInfo CM_Common::NegotiatedProtocolInfo() const
+	{
+		return m_protoV2.load() ? m_protoInfo : ProtocolV2::ProtocolInfo();
+	}
+
 	// Fresh protocol state for a new connection: v1 until negotiated
 	void CM_Common::ResetProtocolState()
 	{

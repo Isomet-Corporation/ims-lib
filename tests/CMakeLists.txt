@@ -53,6 +53,19 @@ if(NOT WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# Hardware-in-the-loop tests (-DIMSLIB_BUILD_HIL_TESTS=ON).  Need a real iMS system on the
+# network, so they are run by hand and deliberately NOT registered with ctest: CI never runs
+# them.  See hil/README.md.
+# ---------------------------------------------------------------------------
+if(IMSLIB_BUILD_HIL_TESTS)
+    add_subdirectory(hil)
+endif()
+
+if(NOT IMSLIB_BUILD_TESTS)
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
 # Test executable
 # ---------------------------------------------------------------------------
 add_executable(ims_unit_tests
