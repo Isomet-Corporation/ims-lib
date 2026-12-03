@@ -55,7 +55,10 @@ namespace iMS::hil {
 		RawLink(const RawLink&) = delete;
 		RawLink& operator=(const RawLink&) = delete;
 
-		bool Connect(const std::string& ip, std::chrono::milliseconds timeout = 2000ms, std::uint16_t port = MessagePort);
+		// Connect to the message port.  With connectBack (a v1 host), first listen on port 28245
+		// and require the device's interrupt connect-back; without it (a v2 host), don't listen.
+		bool Connect(const std::string& ip, std::chrono::milliseconds timeout = 2000ms, std::uint16_t port = MessagePort,
+			bool connectBack = true);
 		void Close();
 		bool IsOpen() const;
 		// Why the last Connect failed
@@ -88,6 +91,16 @@ namespace iMS::hil {
 		std::deque<std::uint8_t> m_rx;
 		std::string m_error;
 	};
+
+	// Send the Ethernet discovery request (UDP, port 28243 -> device:28242) to one device and
+	// return its reply text, or an empty string (with the reason) if none arrives in time
+	std::string DiscoveryReply(const std::string& ip, std::string& why, std::chrono::milliseconds wait = 1500ms);
+	// The number on a discovery reply line "NAME: value", or -1 if the line isn't there
+	long DiscoveryField(const std::string& reply, const std::string& name);
+
+	// Bind a TCP port (any address, without listening) so that no other program can bind it while
+	// the returned handle is held.  Null, with the reason, if the port can't be bound.
+	std::shared_ptr<void> HoldTcpPort(std::uint16_t port, std::string& why);
 
 	// --- v2 frame builders ---------------------------------------------------------------------
 

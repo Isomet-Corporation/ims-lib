@@ -751,4 +751,85 @@ namespace iMS::hil {
 		EXPECT_TRUE(link.Silent(300ms)) << "extra replies after the soak";
 	}
 
+	// --- Interrupt connect-back (section 9) ----------------------------------------------------
+	//
+	// A device that advertises protocol v2 in its discovery reply ("PVER: 2") serves the message
+	// connection without waiting for the interrupt connect-back to host:28245, so a v2 host needs
+	// no listening port (and no firewall rule).  It still connects back, for v1 hosts.
+
+	namespace {
+		// The PVER the device advertises in its discovery reply (-1 if none), or fails the test
+		long AdvertisedPver()
+		{
+			std::string why;
+			const std::string reply = DiscoveryReply(HilSystem::Get().DeviceIp(), why);
+			EXPECT_FALSE(reply.empty()) << why;
+			return DiscoveryField(reply, "PVER");
+		}
+	}
+
+	TEST(FirmwareConnectBack, DiscoveryAdvertisesProtocolVersion)
+	{
+		HilSystem::Get().Disconnect();
+		std::string why;
+		const std::string reply = DiscoveryReply(HilSystem::Get().DeviceIp(), why);
+		ASSERT_FALSE(reply.empty()) << why;
+		EXPECT_GE(DiscoveryField(reply, "PVER"), 2) << "no \"PVER: 2\" line in the discovery reply:\n" << reply;
+		// The lines the library already reads are still there
+		EXPECT_NE(reply.find("SNO: "), std::string::npos) << reply;
+	}
+
+	// A host that doesn't listen on 28245 is answered at once, connection after connection
+	TEST(FirmwareConnectBack, AnswersWithoutConnectBack)
+	{
+		HilSystem::Get().Disconnect();
+		if (AdvertisedPver() < 2) GTEST_SKIP() << "the device doesn't advertise PVER 2 when discovered";
+		const std::string ip = HilSystem::Get().DeviceIp();
+		for (int i = 0; i < 5; i++) {
+			SCOPED_TRACE("connection " + std::to_string(i));
+			RawLink link;
+			ASSERT_TRUE(link.Connect(ip, 2000ms, RawLink::MessagePort, false)) << link.Error();
+			const auto t0 = std::chrono::steady_clock::now();
+			RxFrame f;
+			ASSERT_TRUE(link.TransactV1(V1RegRead(HostReport::Actions::CTRLR_REG, ProtocolV2::InfoBase, 20), f, 3000ms))
+				<< "the v1 probe went unanswered without the connect-back";
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+			EXPECT_LT(ms, 250) << "the first reply took " << ms << " ms: is the device waiting for its connect-back?";
+			const auto words = f.v1.Payload<std::vector<std::uint16_t>>();
+			ASSERT_FALSE(words.empty());
+			EXPECT_EQ(words[0], ProtocolV2::InfoMagic);
+			RxFrame g;
+			ASSERT_TRUE(link.TransactV2(CtrlrRegReadV2(static_cast<std::uint16_t>(1300 + i), 0), {}, g));
+			EXPECT_EQ(g.hdr.seq, 1300 + i);
+			EXPECT_EQ(g.Status(), Status::OK);
+			link.Close();
+			std::this_thread::sleep_for(100ms);
+		}
+	}
+
+	// A v1 host connecting just after a v2 host (whose connect-back went unanswered) still gets
+	// its connect-back, and its requests answered
+	TEST(FirmwareConnectBack, V1HostAfterV2HostGetsConnectBack)
+	{
+		HilSystem::Get().Disconnect();
+		if (AdvertisedPver() < 2) GTEST_SKIP() << "the device doesn't advertise PVER 2 when discovered";
+		const std::string ip = HilSystem::Get().DeviceIp();
+		for (int i = 0; i < 3; i++) {
+			SCOPED_TRACE("round " + std::to_string(i));
+			{
+				RawLink v2host;
+				ASSERT_TRUE(v2host.Connect(ip, 2000ms, RawLink::MessagePort, false)) << v2host.Error();
+				RxFrame f;
+				ASSERT_TRUE(v2host.TransactV1(V1RegRead(HostReport::Actions::CTRLR_REG, 0), f, 3000ms));
+			}
+			std::this_thread::sleep_for(100ms);
+			RawLink v1host;
+			ASSERT_TRUE(v1host.Connect(ip, 4000ms)) << v1host.Error();
+			RxFrame f;
+			EXPECT_TRUE(v1host.TransactV1(V1RegRead(HostReport::Actions::CTRLR_REG, 0), f, 2000ms));
+			v1host.Close();
+			std::this_thread::sleep_for(100ms);
+		}
+	}
+
 }

@@ -31,7 +31,11 @@ cmake --build build-tests --config Release --target ims_hil_tests
 GoogleTest options (`--gtest_filter`, `--gtest_repeat`, `--gtest_output=xml:...`) work as usual.
 
 **Windows Firewall:** the device connects back to the host on TCP 28245 when a message
-connection opens, and doesn't answer messages until that connection is made. If Windows asks
+connection opens. Firmware that doesn't advertise `PVER: 2` in its discovery reply answers no
+messages until that connection is made, and v1 connections always need it for interrupts. (A
+library v2 connection to a device that advertises `PVER: 2` doesn't listen on 28245 at all;
+see the `FirmwareConnectBack` and `LibraryLinkConnections.V2ConnectsWithoutInterruptPort`
+tests.) If Windows asks
 whether `ims_hil_tests.exe` may accept connections, allow it on the network the system is on.
 If the prompt was dismissed, Windows adds a *block* rule, and every wire test fails with "the
 device did not connect back to port 28245". Change that rule to *allow* (Windows Defender

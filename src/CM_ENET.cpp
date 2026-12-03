@@ -196,6 +196,10 @@ static std::string logErrorString(int err = INT_MAX) {
 			unsigned char MACAddress[6];
 			std::string RemoteIPAddr;
 			std::string HostIPAddr;
+			// Highest message protocol version in the discovery reply's "PVER:" line; 1 if absent.
+			//	A device advertising 2 or more delivers v2 interrupts inline on the message
+			//	connection and serves that connection without the interrupt connect-back.
+			int pverMax = 1;
 		};
 
 		std::list<InterfaceConnectionDetail>* intf_detail;
@@ -236,6 +240,10 @@ static std::string logErrorString(int err = INT_MAX) {
 
 		// Whether each device found by a scan needs message serialisation, keyed by serial number
 		std::map<std::string, bool> serialiseBySerial;
+
+		// The current connection has no interrupt connect-back: interrupts are expected inline on
+		//	the message connection (protocol v2)
+		bool inlineInterrupts = false;
 
         void SetOwner(std::shared_ptr<IConnectionManager> mgr) {m_parent = mgr;}
 	private:
@@ -482,9 +490,16 @@ static std::string logErrorString(int err = INT_MAX) {
 									*(eol - 1) = '\0';
 									detail.HostIPAddr = std::string(&rxPtr[7]);
 								}
+								else if (!strncmp(rxPtr, "PVER: ", 6))
+								{
+									// Highest message protocol version (devices from protocol v2 on)
+									const unsigned long pver = strtoul(rxPtr + 6, NULL, 10);
+									if (pver >= 1 && pver <= 255) detail.pverMax = static_cast<int>(pver);
+								}
 								rxPtr = eol + 1;
 							}
-					BOOST_LOG_SEV(lg::get(), sev::info) << "Response received from " << detail.serialNo << " at " << RemoteAddr << std::endl;
+					BOOST_LOG_SEV(lg::get(), sev::info) << "Response received from " << detail.serialNo << " at " << RemoteAddr
+							<< " (protocol v" << detail.pverMax << " advertised)" << std::endl;
 							intf_detail->push_back(detail);
 						}
 					} while (numBytes > 0);
@@ -592,88 +607,106 @@ static std::string logErrorString(int err = INT_MAX) {
 					<< ((setting < 0) ? (known == pImpl->serialiseBySerial.end() ? " (device not yet identified)" : " (from controller model and firmware)") : " (set explicitly)");
 			}
 
-			// Connect TCP Client to Server
-			SOCKADDR_IN ServerAddr, InterruptAddr;
-			SOCKET InterruptSock;
+			// Just in case we've been passed a port connection (serial:ipaddr) instead of just a serial number
+			const std::string serial_ = serial.substr(0, serial.find_first_of(":"));
 
-#ifdef WIN32
-			pImpl->msgSock = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
-			InterruptSock = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
-#else
-			pImpl->msgSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-			InterruptSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-#endif
-			if ((pImpl->msgSock == INVALID_SOCKET) || (InterruptSock == INVALID_SOCKET))
-			{
-				BOOST_LOG_SEV(lg::get(), sev::error) << "client socket error: " << logErrorString() << std::endl;
-
-				// Exit 
-				return;
-			}
-			memset((void *)&ServerAddr, '\0', sizeof(SOCKADDR));
+			SOCKADDR_IN ServerAddr;
+			memset((void *)&ServerAddr, '\0', sizeof(ServerAddr));
 			// IPv4
 			ServerAddr.sin_family = AF_INET;
 			// Port no.
 			ServerAddr.sin_port = htons(pImpl->IMSMSG_PORT);
 
-			// Just in case we've been passed a port connection (serial:ipaddr) instead of just a serial number
-			std::string serial_ = serial.substr(0,serial.find_first_of(":"));
-
-			// The IP address
+			// The IP address, and the protocol version the device advertised when discovered
+			int pverMax = 1;
 			for (std::list<Impl::InterfaceConnectionDetail>::iterator it = pImpl->intf_detail->begin(); it != pImpl->intf_detail->end(); ++it)
 			{
 				if (it->serialNo == serial_)
 				{
 					inet_pton(AF_INET, it->RemoteIPAddr.c_str(), (void*)&ServerAddr.sin_addr);
-					//ServerAddr.sin_addr.s_addr = inet_addr(it->RemoteIPAddr.c_str());
+					pverMax = it->pverMax;
 				}
 			}
-			memcpy(&InterruptAddr, (void *)&ServerAddr, sizeof(SOCKADDR));
-			InterruptAddr.sin_port = htons(pImpl->IMSINTR_PORT);
 
-			// Unlike the messaging socket, the interrupt socket it only a listener, so we can quite happily bind to any interface
-			InterruptAddr.sin_addr.s_addr = INADDR_ANY;
+			// Interrupts.  A v1 device delivers them on a second connection that it opens back to
+			//	the host's port 28245 as soon as it accepts the message connection, so the host has
+			//	to listen there (and a host firewall has to let the device in).  A device that
+			//	advertises protocol v2 in its discovery reply delivers v2 interrupts inline on the
+			//	message connection and doesn't need the connect-back, so when this host will use v2
+			//	with it there is nothing to listen for.  (The device may still try to connect back,
+			//	for older hosts; finding nothing listening is harmless to it.)
+			pImpl->inlineInterrupts = (GetProtocolPreference() == ProtocolPreference::AUTO) && (pverMax >= ProtocolV2::Version);
+			pImpl->intrSock = INVALID_SOCKET;
+			if (pImpl->inlineInterrupts) {
+				BOOST_LOG_SEV(lg::get(), sev::info) << "Device advertises protocol v" << pverMax
+					<< ": interrupts expected on the message connection, no interrupt port opened" << std::endl;
+			}
 
-			int on = 1;
-			// Clean out any old fragments of socket connections hanging around
-			if (setsockopt(InterruptSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on)) == -1) {
+			auto closeSock = [](SOCKET s) {
+				if (s == INVALID_SOCKET) return;
 #ifdef WIN32
-				int err = WSAGetLastError();
-				BOOST_LOG_SEV(lg::get(), sev::error) << "setsockopt (SO_REUSEADDR): " << logErrorString(err) << std::endl;
-				closesocket(pImpl->msgSock);
-				closesocket(InterruptSock);
+				closesocket(s);
 #else
-				BOOST_LOG_SEV(lg::get(), sev::error) << "setsockopt (SO_REUSEADDR): " << strerror(errno) << std::endl;
-				close(pImpl->msgSock);
-				close(InterruptSock);
+				close(s);
 #endif
+			};
+
+			// Connect TCP Client to Server
+			SOCKET InterruptSock = INVALID_SOCKET;
+#ifdef WIN32
+			pImpl->msgSock = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+			if (!pImpl->inlineInterrupts) InterruptSock = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+#else
+			pImpl->msgSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			if (!pImpl->inlineInterrupts) InterruptSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#endif
+			if ((pImpl->msgSock == INVALID_SOCKET) || (!pImpl->inlineInterrupts && (InterruptSock == INVALID_SOCKET)))
+			{
+				BOOST_LOG_SEV(lg::get(), sev::error) << "client socket error: " << logErrorString() << std::endl;
+				closeSock(pImpl->msgSock);
+				closeSock(InterruptSock);
+				// Exit
 				return;
 			}
 
-			// Bind interrupt socket
-			int bindResult = bind(InterruptSock, (SOCKADDR *)&InterruptAddr, sizeof(InterruptAddr));
-			if (INVALID_SOCKET == bindResult) {
-#ifdef WIN32
-				int err = WSAGetLastError();
-				BOOST_LOG_SEV(lg::get(), sev::error) << "interrupt socket failed to bind: " << logErrorString(err) << std::endl;
-				closesocket(pImpl->msgSock);
-				closesocket(InterruptSock);
-#else
-				BOOST_LOG_SEV(lg::get(), sev::error) << "bind error: " << strerror(errno) << std::endl;
-				close(pImpl->msgSock);
-				close(InterruptSock);
-#endif
-				return;
+			if (InterruptSock != INVALID_SOCKET)
+			{
+				SOCKADDR_IN InterruptAddr;
+				memcpy(&InterruptAddr, (void *)&ServerAddr, sizeof(InterruptAddr));
+				InterruptAddr.sin_port = htons(pImpl->IMSINTR_PORT);
+
+				// Unlike the messaging socket, the interrupt socket it only a listener, so we can quite happily bind to any interface
+				InterruptAddr.sin_addr.s_addr = INADDR_ANY;
+
+				int on = 1;
+				// Clean out any old fragments of socket connections hanging around
+				if (setsockopt(InterruptSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on)) == -1) {
+					BOOST_LOG_SEV(lg::get(), sev::error) << "setsockopt (SO_REUSEADDR): " << logErrorString() << std::endl;
+					closeSock(pImpl->msgSock);
+					closeSock(InterruptSock);
+					return;
+				}
+
+				// Bind interrupt socket
+				int bindResult = bind(InterruptSock, (SOCKADDR *)&InterruptAddr, sizeof(InterruptAddr));
+				if (INVALID_SOCKET == bindResult) {
+					BOOST_LOG_SEV(lg::get(), sev::error) << "interrupt socket failed to bind: " << logErrorString() << std::endl;
+					closeSock(pImpl->msgSock);
+					closeSock(InterruptSock);
+					return;
+				}
 			}
 
 			//set the sockets to non-blocking mode
 #ifdef WIN32
 			u_long iMode = 1;
 			int iResult = ioctlsocket(pImpl->msgSock, FIONBIO, &iMode);
-			iResult |= ioctlsocket(InterruptSock, FIONBIO, &iMode);
+			if (InterruptSock != INVALID_SOCKET) iResult |= ioctlsocket(InterruptSock, FIONBIO, &iMode);
 			if (iResult != NO_ERROR)
 			{
 				BOOST_LOG_SEV(lg::get(), sev::error) << "ioctlsocket (FIONBIO) failed with error: " << iResult << std::endl;
+				closeSock(pImpl->msgSock);
+				closeSock(InterruptSock);
 				return;
 			}
 
@@ -685,7 +718,7 @@ static std::string logErrorString(int err = INT_MAX) {
 
 #else
 			fcntl(pImpl->msgSock, F_SETFL, O_NONBLOCK);
-			fcntl(InterruptSock, F_SETFL, O_NONBLOCK);
+			if (InterruptSock != INVALID_SOCKET) fcntl(InterruptSock, F_SETFL, O_NONBLOCK);
 			// Force the socket to send each message as it arrives in the buffer (disables Nagle algorithm: warning - this will impede network performance)
 			{
 				int flag = 1;
@@ -696,23 +729,22 @@ static std::string logErrorString(int err = INT_MAX) {
 				                        sizeof(int));    /* length of option value */
 				 if (result < 0) {
 					BOOST_LOG_SEV(lg::get(), sev::error) << "setsockopt (TCP_NODELAY): " << strerror(errno) << std::endl;
+					closeSock(pImpl->msgSock);
+					closeSock(InterruptSock);
 					 return;
 				 }
 			}
 #endif
 
 			// And start listening
-			int listenResult = listen(InterruptSock, SOMAXCONN);
-			if (INVALID_SOCKET == listenResult) {
-				BOOST_LOG_SEV(lg::get(), sev::error) << "interrupt socket failed to listen: " << listenResult << std::endl;
-#ifdef WIN32
-				closesocket(pImpl->msgSock);
-				closesocket(InterruptSock);
-#else
-				close(pImpl->msgSock);
-				close(InterruptSock);
-#endif
-				return;
+			if (InterruptSock != INVALID_SOCKET) {
+				int listenResult = listen(InterruptSock, SOMAXCONN);
+				if (INVALID_SOCKET == listenResult) {
+					BOOST_LOG_SEV(lg::get(), sev::error) << "interrupt socket failed to listen: " << listenResult << std::endl;
+					closeSock(pImpl->msgSock);
+					closeSock(InterruptSock);
+					return;
+				}
 			}
 
 			const long ConnectTimeoutSec = 4;
@@ -728,19 +760,15 @@ static std::string logErrorString(int err = INT_MAX) {
 #ifdef WIN32
 				int err = WSAGetLastError();
 				if (err != WSAEWOULDBLOCK) {
-					BOOST_LOG_SEV(lg::get(), sev::error) << "Client: connect() failed! " << logErrorString(err) << std::endl;
-					// Close the socket
-					closesocket(pImpl->msgSock);
-					closesocket(InterruptSock);
 #else
 				int err = errno;
 				if ((err != EWOULDBLOCK) && (err != EINPROGRESS)) {
+#endif
 					BOOST_LOG_SEV(lg::get(), sev::error) << "Client: connect() failed! " << logErrorString(err) << std::endl;
 					// Close the socket
-					close(pImpl->msgSock);
-					close(InterruptSock);
-#endif
-					// Exit 
+					closeSock(pImpl->msgSock);
+					closeSock(InterruptSock);
+					// Exit
 					return;
 				}
 				else
@@ -758,65 +786,53 @@ static std::string logErrorString(int err = INT_MAX) {
 					}
 					else {
 						BOOST_LOG_SEV(lg::get(), sev::error) << "Client: connect() timed out! " << logErrorString() << std::endl;
-#ifdef WIN32
 						// Close the socket
-						closesocket(pImpl->msgSock);
-						closesocket(InterruptSock);
-#else
-						close(pImpl->msgSock);
-						close(InterruptSock);
-#endif
-						// Exit 
+						closeSock(pImpl->msgSock);
+						closeSock(InterruptSock);
+						// Exit
 						return;
 					}
-					//printf("Client: connect() is OK, got connected...\n");
-					//printf("Client: Ready for sending and receiving data...\n");
 				}
 			}
 
-			// Finally, we are expecting the device to try to connect to our interrupt socket, but not all
+			// Finally, a v1 device is expected to connect to our interrupt socket, but not all
 			// firmware versions support this, so allow a timeout to continue
+			if (InterruptSock != INVALID_SOCKET)
+			{
+				fd_set Read;
+				FD_ZERO(&Read);
+				FD_SET(InterruptSock, &Read);
+				// select() may have updated Timeout to the time remaining (Linux), so reset it
+				Timeout.tv_sec = ConnectTimeoutSec;
+				Timeout.tv_usec = 0;
+				select(InterruptSock+1, &Read, NULL, NULL, &Timeout);
+				if (FD_ISSET(InterruptSock, &Read))
 				{
-					fd_set Read;
-					FD_ZERO(&Read);
-					FD_SET(InterruptSock, &Read);
-					// select() may have updated Timeout to the time remaining (Linux), so reset it
-					Timeout.tv_sec = ConnectTimeoutSec;
-					Timeout.tv_usec = 0;
-					select(InterruptSock+1, &Read, NULL, NULL, &Timeout);
-					if (FD_ISSET(InterruptSock, &Read))
-					{
-						pImpl->intrSock = accept(InterruptSock, NULL, NULL);
+					pImpl->intrSock = accept(InterruptSock, NULL, NULL);
 #ifdef WIN32
-						if (INVALID_SOCKET == pImpl->intrSock) {
+					if (INVALID_SOCKET == pImpl->intrSock) {
 #else
-						if (static_cast<int>(pImpl->intrSock) < 0) {
+					if (static_cast<int>(pImpl->intrSock) < 0) {
 #endif
-							BOOST_LOG_SEV(lg::get(), sev::warning) << "Client: accept() failed! Continuing without interrupts " << logErrorString() << std::endl;
-							pImpl->intrSock = INVALID_SOCKET;
-						} else {
-#ifdef __linux__
-							// v1.8.5 (Linux)
-							// intrSock does not inherit the flags of InterruptSock, unlike in BSD and Windows
-							// https://stackoverflow.com/questions/8053294/is-sockets-accept-return-descriptor-blocking-or-non-blocking/8053432
-							fcntl(pImpl->intrSock, F_SETFL, O_NONBLOCK);
-#endif
-						}
-					}
-					else {
+						BOOST_LOG_SEV(lg::get(), sev::warning) << "Client: accept() failed! Continuing without interrupts " << logErrorString() << std::endl;
 						pImpl->intrSock = INVALID_SOCKET;
-						BOOST_LOG_SEV(lg::get(), sev::warning) << "Client: device did not connect to the interrupt port within "
-							<< ConnectTimeoutSec << " s (accept timed out). Continuing without interrupts" << std::endl;
-					}
-#ifdef WIN32
-					// No longer need server socket
-					closesocket(InterruptSock);
-#else
-					close(InterruptSock);
+					} else {
+#ifdef __linux__
+						// v1.8.5 (Linux)
+						// intrSock does not inherit the flags of InterruptSock, unlike in BSD and Windows
+						// https://stackoverflow.com/questions/8053294/is-sockets-accept-return-descriptor-blocking-or-non-blocking/8053432
+						fcntl(pImpl->intrSock, F_SETFL, O_NONBLOCK);
 #endif
-
+					}
 				}
-
+				else {
+					pImpl->intrSock = INVALID_SOCKET;
+					BOOST_LOG_SEV(lg::get(), sev::warning) << "Client: device did not connect to the interrupt port within "
+						<< ConnectTimeoutSec << " s (accept timed out). Continuing without interrupts" << std::endl;
+				}
+				// No longer need server socket
+				closeSock(InterruptSock);
+			}
 
 			// Keep retransmitting for longer before the host's TCP gives the connection up.  The
 			// default (Windows: about 19 s after the first unacknowledged segment, its last
@@ -1306,12 +1322,27 @@ static std::string logErrorString(int err = INT_MAX) {
 		}
 	}
 
+	void CM_ENET::ProtocolNegotiated()
+	{
+		if (!DeviceIsOpen || !pImpl->inlineInterrupts) return;
+		if (!ProtocolV2Active()) {
+			BOOST_LOG_SEV(lg::get(), sev::warning) << "The device advertised protocol v2 when discovered but the connection is on v1. "
+				"No interrupt port was opened, so interrupts from the device will not be received on this connection" << std::endl;
+		}
+		else if (!(NegotiatedProtocolInfo().features & ProtocolV2::FEATURE_INTR_INLINE)) {
+			BOOST_LOG_SEV(lg::get(), sev::warning) << "The device doesn't advertise inline interrupts (INTR_INLINE). "
+				"No interrupt port was opened, so interrupts from the device will not be received on this connection" << std::endl;
+		}
+	}
+
 	void CM_ENET::InterruptReceiver()
 	{
-		// No interrupt connection (the device didn't connect back): nothing to receive.  Without this
-		// check, select() on the invalid socket fails immediately and the loop spins.
+		// No interrupt connection (interrupts come inline on the message connection, or the device
+		// didn't connect back): nothing to receive.  Without this check, select() on the invalid
+		// socket fails immediately and the loop spins.
 		if (pImpl->intrSock == INVALID_SOCKET) {
-			BOOST_LOG_SEV(lg::get(), sev::debug) << "Interrupt receiver not started: no interrupt connection" << std::endl;
+			BOOST_LOG_SEV(lg::get(), sev::debug) << "Interrupt receiver not started: no interrupt connection"
+				<< (pImpl->inlineInterrupts ? " (interrupts inline)" : "") << std::endl;
 			return;
 		}
 

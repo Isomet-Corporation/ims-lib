@@ -276,6 +276,31 @@ namespace iMS::hil {
 		HilSystem::Get().Disconnect();
 	}
 
+	// With a device that advertises v2 when discovered, the library opens no interrupt port for a
+	// v2 connection: it connects while another program holds port 28245, and the device answers
+	// without its connect-back.  A v1 connection still needs the port (not tested: it would fail).
+	TEST(LibraryLinkConnections, V2ConnectsWithoutInterruptPort)
+	{
+		HilSystem::Get().Disconnect();
+		std::string why;
+		const std::string reply = DiscoveryReply(HilSystem::Get().DeviceIp(), why);
+		ASSERT_FALSE(reply.empty()) << why;
+		if (DiscoveryField(reply, "PVER") < 2) GTEST_SKIP() << "the device doesn't advertise PVER 2 when discovered";
+
+		const auto held = HoldTcpPort(RawLink::InterruptPort, why);
+		ASSERT_TRUE(held) << why;
+		for (int i = 0; i < 3; i++) {
+			SCOPED_TRACE("connection " + std::to_string(i));
+			const auto t0 = std::chrono::steady_clock::now();
+			ASSERT_TRUE(HilSystem::Get().Connect(Protocol::V2, why)) << why;
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+			std::cout << "  connected and negotiated v2 in " << ms << " ms\n";
+			EXPECT_TRUE(Conn()->NegotiatedProtocolInfo().features & ProtocolV2::FEATURE_INTR_INLINE);
+			EXPECT_TRUE(ReplyOk(Conn()->SendMsgBlocking(RegRead(HostReport::Actions::CTRLR_REG, 0))));
+			HilSystem::Get().Disconnect();
+		}
+	}
+
 	TEST(LibraryLinkConnections, V2FasterOrEqualForPipelinedReads)
 	{
 		// Informational: v1 on Ethernet is serialised (one request in flight); v2 pipelines up to

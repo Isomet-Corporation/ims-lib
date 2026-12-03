@@ -103,6 +103,9 @@ namespace iMS {
 		virtual bool SupportsProtocolV2() const { return true; }
 		// Switch the current connection to protocol v2 with the device's advertised limits
 		void EnableProtocolV2(const ProtocolV2::ProtocolInfo& info);
+		ProtocolPreference GetProtocolPreference() const { return static_cast<ProtocolPreference>(m_protocolPref.load()); }
+		// Called at the end of every NegotiateProtocol(), whatever it chose (see ProtocolV2Active())
+		virtual void ProtocolNegotiated() {}
 
 		// Message serialisation (one request in flight at a time).  Off by default; connection
 		//	types that need it enable it (CM_ETH decides per device on Connect) and call
@@ -322,6 +325,7 @@ namespace iMS {
         void RouteFrameV2(const ProtocolV2::Header& hdr, const std::vector<std::uint8_t>& payload,
             const std::vector<std::uint8_t>& wire);
         ProtocolV2::ProtocolInfo ReadProtocolInfo(HostReport::Actions action, bool& answered);
+        void ChooseProtocol();
 
         void HandleMessage(const std::shared_ptr<Message>& m);
         void HandleResponseDone(std::shared_ptr<Message> m);

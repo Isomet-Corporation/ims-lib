@@ -2,6 +2,8 @@
 
 #include <boost/asio.hpp>
 
+#include <array>
+#include <cstdlib>
 #include <sstream>
 #include <thread>
 
@@ -15,7 +17,8 @@ namespace iMS::hil {
 		asio::io_context io;
 		tcp::socket sock{ io };
 		// The device connects back to the host's port 28245 (the v1 interrupt channel) when a
-		// message connection opens, and doesn't answer messages until that connection is made
+		// message connection opens.  Firmware before the connect-back change doesn't answer
+		// messages until that connection is made.
 		tcp::acceptor acceptor{ io };
 		tcp::socket intr{ io };
 	};
@@ -23,12 +26,26 @@ namespace iMS::hil {
 	RawLink::RawLink() : p(std::make_unique<Impl>()) {}
 	RawLink::~RawLink() { Close(); }
 
-	bool RawLink::Connect(const std::string& ip, std::chrono::milliseconds timeout, std::uint16_t port)
+	bool RawLink::Connect(const std::string& ip, std::chrono::milliseconds timeout, std::uint16_t port, bool connectBack)
 	{
 		Close();
 		boost::system::error_code ec;
 		const auto addr = asio::ip::make_address(ip, ec);
 		if (ec) { m_error = "bad address " + ip; return false; }
+
+		if (!connectBack) {
+			bool done = false;
+			p->io.restart();
+			p->sock.async_connect(tcp::endpoint(addr, port), [&](const boost::system::error_code& e) { ec = e; done = true; });
+			const auto end = std::chrono::steady_clock::now() + timeout;
+			while (!done && std::chrono::steady_clock::now() < end)
+				p->io.run_one_for(std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()));
+			if (!done) { boost::system::error_code e2; p->sock.close(e2); p->io.restart(); p->io.poll(); }
+			if (!done || ec) { m_error = done ? "connect: " + ec.message() : std::string("connect: timed out"); boost::system::error_code e2; p->sock.close(e2); return false; }
+			p->sock.set_option(tcp::no_delay(true), ec);
+			m_rx.clear();
+			return true;
+		}
 
 		// Listen for the device's connect-back before connecting
 		if (!p->acceptor.is_open()) {
@@ -270,6 +287,69 @@ namespace iMS::hil {
 		f.len = bytes;
 		r.Fields(f);
 		return r;
+	}
+
+	std::string DiscoveryReply(const std::string& ip, std::string& why, std::chrono::milliseconds wait)
+	{
+		using asio::ip::udp;
+		boost::system::error_code ec;
+		const auto addr = asio::ip::make_address(ip, ec);
+		if (ec) { why = "bad address " + ip; return {}; }
+
+		asio::io_context io;
+		udp::socket s{ io };
+		s.open(udp::v4(), ec);
+		if (!ec) s.set_option(udp::socket::reuse_address(true), ec);
+		if (!ec) s.set_option(asio::socket_base::broadcast(true), ec);
+		// The device answers to port 28243, as the library's discovery does
+		if (!ec) s.bind(udp::endpoint(udp::v4(), 28243), ec);
+		if (ec) { why = "UDP socket on port 28243: " + ec.message(); return {}; }
+		const std::string req = "Discovery: Who is out there?\n";
+		s.send_to(asio::buffer(req), udp::endpoint(addr, 28242), 0, ec);
+		if (ec) { why = "send: " + ec.message(); return {}; }
+
+		std::array<char, 1600> buf{};
+		udp::endpoint from;
+		std::size_t n = 0;
+		bool done = false;
+		s.async_receive_from(asio::buffer(buf), from, [&](const boost::system::error_code& e, std::size_t len) {
+			ec = e; n = len; done = true;
+		});
+		const auto end = std::chrono::steady_clock::now() + wait;
+		while (!done && std::chrono::steady_clock::now() < end)
+			io.run_one_for(std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()));
+		if (!done) { why = "no discovery reply from " + ip; return {}; }
+		if (ec) { why = "receive: " + ec.message(); return {}; }
+		return std::string(buf.data(), n);
+	}
+
+	std::shared_ptr<void> HoldTcpPort(std::uint16_t port, std::string& why)
+	{
+		struct Holder { asio::io_context io; tcp::acceptor a{ io }; };
+		auto h = std::make_shared<Holder>();
+		boost::system::error_code ec;
+		h->a.open(tcp::v4(), ec);
+#ifdef _WIN32
+		// Without this, Windows lets a socket with SO_REUSEADDR (as the library's) bind the port too
+		if (!ec) h->a.set_option(asio::detail::socket_option::boolean<SOL_SOCKET, SO_EXCLUSIVEADDRUSE>(true), ec);
+#endif
+		if (!ec) h->a.bind(tcp::endpoint(tcp::v4(), port), ec);
+		if (ec) { why = "bind port " + std::to_string(port) + ": " + ec.message(); return nullptr; }
+		return h;
+	}
+
+	long DiscoveryField(const std::string& reply, const std::string& name)
+	{
+		const std::string key = name + ": ";
+		std::size_t pos = 0;
+		while (pos < reply.size()) {
+			const std::size_t eol = reply.find('\n', pos);
+			const std::string line = reply.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+			if (line.compare(0, key.size(), key) == 0) return std::strtol(line.c_str() + key.size(), nullptr, 10);
+			if (eol == std::string::npos) break;
+			pos = eol + 1;
+		}
+		return -1;
 	}
 
 }

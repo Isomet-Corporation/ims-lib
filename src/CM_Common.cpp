@@ -287,6 +287,12 @@ namespace iMS {
 	// connection starts on v1; the probe itself uses v1 register reads.
 	void CM_Common::NegotiateProtocol()
 	{
+		ChooseProtocol();
+		ProtocolNegotiated();
+	}
+
+	void CM_Common::ChooseProtocol()
+	{
 		m_protoV2.store(false);
 		m_v2Window.store(0);
 		m_v2RelayWindow.store(0);
