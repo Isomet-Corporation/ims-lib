@@ -327,6 +327,8 @@ namespace iMS
                                 }
                                 case (static_cast<int>(HostReport::Actions::SYNTH_REG)) : {
                                     std::vector<std::uint16_t> data = Resp.Payload< std::vector<std::uint16_t> >();
+                                    // An error reply (e.g. no synthesiser behind the controller) has no data
+                                    if (data.size() < 2) break;
                                     double hours = (double)(((std::uint32_t)data[1] << 16) + data[0]) / 10.0;
                                     switch (Resp.Fields().addr)
                                     {

@@ -118,19 +118,24 @@ namespace iMS
 				if (m_parent->m_msgRegistry.size() > 0) {
                     auto m = m_parent->m_msgRegistry.findMessage(param);
                     if (m) {
-                        with_locked(m_parent->m_ims, [&](std::shared_ptr<IMSSystem> ims) { 
+                        bool measured = false;
+                        with_locked(m_parent->m_ims, [&](std::shared_ptr<IMSSystem> ims) {
                             auto conn = ims->Connection();
                             const DeviceReport& Resp = conn->Response(param);
                             auto v = Resp.Payload<std::vector<std::uint16_t>>();
+                            // An error reply (e.g. no synthesiser behind the controller) has no data
+                            if (v.size() < 4) return;
 
                             m_parent->m_measurements[VCO::MEASURE::ANLG_INPUT_A_VOLTS] = Percent(100.0 * (double)v[0] / 65535.0);
                             m_parent->m_measurements[VCO::MEASURE::ANLG_INPUT_B_VOLTS] = Percent(100.0 * (double)v[1] / 65535.0);
                             m_parent->m_measurements[VCO::MEASURE::ANLG_INPUT_A_PROCESSED] = Percent(100.0 * (double)v[2] / 65535.0);
                             m_parent->m_measurements[VCO::MEASURE::ANLG_INPUT_B_PROCESSED] = Percent(100.0 * (double)v[3] / 65535.0);
-
+                            measured = true;
                         });
-                        m_parent->m_Event.Trigger<int>((void*)m_parent, VCOEvents::VCO_UPDATE_AVAILABLE, 0);
-                        m_parent->m_Event.Trigger<double>((void*)m_parent, VCOEvents::VCO_UPDATE_AVAILABLE, 0.0);
+                        if (measured) {
+                            m_parent->m_Event.Trigger<int>((void*)m_parent, VCOEvents::VCO_UPDATE_AVAILABLE, 0);
+                            m_parent->m_Event.Trigger<double>((void*)m_parent, VCOEvents::VCO_UPDATE_AVAILABLE, 0.0);
+                        }
                         m_parent->m_msgRegistry.removeMessage(param);
                     }
 				}
