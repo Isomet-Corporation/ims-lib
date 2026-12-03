@@ -863,20 +863,34 @@ namespace iMS
 		return p_Impl->m_fst;
 	}
 
-	FWVersion::FWVersion() {};
+	FWVersion::FWVersion() : build_date{} {};
 
+	// Without the four version words (e.g. no synthesiser answered), the version is -1 and the
+	// build date all zero
 	FWVersion::FWVersion(const std::vector<std::uint16_t>& data) :
 		major((data.size() == 4) ? (data[0] >> 8) & 0xFF : -1),
 		minor((data.size() == 4) ? (data[0] & 0xFF) : -1),
 		revision((data.size() == 4) ? data[1] : -1),
-		build_date({ 0, (data[3] & 0xFF), ((data[3] >> 8) & 0xFF), (data[2] & 0x1F),
-		((data[2] >> 5) & 0xF)-1, 100+((data[2] >> 9) & 0x7F), 1, 1, 0 })
-	{}
+		build_date{}
+	{
+		if (data.size() == 4) {
+			build_date = { 0, (data[3] & 0xFF), ((data[3] >> 8) & 0xFF), (data[2] & 0x1F),
+				((data[2] >> 5) & 0xF) - 1, 100 + ((data[2] >> 9) & 0x7F), 1, 1, 0 };
+		}
+	}
 
 	std::ostream& operator <<(std::ostream& stream, const FWVersion& ver) {
-		char time[100];//"%a %b %d %R %Y
-		std::strftime(time, sizeof(time), "  %a %b %d %Y %H:%M %Z", &ver.build_date);
-		stream << ver.major << "." << ver.minor << "." << ver.revision << time;
+		stream << ver.major << "." << ver.minor << "." << ver.revision;
+		// strftime aborts the program (MSVC invalid parameter handler) on out-of-range fields,
+		//	so only a valid build date is printed
+		const std::tm& t = ver.build_date;
+		const bool dateValid = (ver.major >= 0) && (t.tm_sec >= 0 && t.tm_sec <= 60) && (t.tm_min >= 0 && t.tm_min <= 59)
+			&& (t.tm_hour >= 0 && t.tm_hour <= 23) && (t.tm_mday >= 1 && t.tm_mday <= 31) && (t.tm_mon >= 0 && t.tm_mon <= 11)
+			&& (t.tm_wday >= 0 && t.tm_wday <= 6) && (t.tm_yday >= 0 && t.tm_yday <= 365);
+		if (dateValid) {
+			char time[100];
+			if (std::strftime(time, sizeof(time), "  %a %b %d %Y %H:%M %Z", &t) > 0) stream << time;
+		}
 		return stream;
 	}
 }
