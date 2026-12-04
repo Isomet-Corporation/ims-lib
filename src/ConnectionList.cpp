@@ -467,9 +467,11 @@ namespace iMS
 					(*iter)->SetProtocolPreference(IConnectionManager::ProtocolPreference::AUTO);
 				else if (*settings.Protocol == "v1")
 					(*iter)->SetProtocolPreference(IConnectionManager::ProtocolPreference::V1);
-				else
+				else {
 					BOOST_LOG_SEV(lg::get(), sev::warning) << "Connection module " << (*iter)->Ident()
 						<< ": unknown protocol setting \"" << *settings.Protocol << "\" (expected v1 or auto); using v1";
+					(*iter)->SetProtocolPreference(IConnectionManager::ProtocolPreference::V1);
+				}
 			}
 			pImpl->config_map->emplace((*iter)->Ident(), ConnectionConfig(settings.IncludeInScan));
             pImpl->settings_map->emplace((*iter)->Ident(), nullptr);

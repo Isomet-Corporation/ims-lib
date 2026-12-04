@@ -277,7 +277,8 @@ namespace iMS {
         MessageHandle m_rxCursor{ 0 };
 
         // --- Protocol v2 (09-26-015-SPEC-001) ---
-        std::atomic<int> m_protocolPref{ static_cast<int>(ProtocolPreference::V1) };
+        // AUTO: use protocol v2 where the device advertises it (09-26-015-SPEC-001 section 7.1)
+        std::atomic<int> m_protocolPref{ static_cast<int>(ProtocolPreference::AUTO) };
         std::atomic<bool> m_protoV2{ false };
         // Written before m_protoV2 is set, read only while it is set
         ProtocolV2::ProtocolInfo m_protoInfo;

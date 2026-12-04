@@ -68,9 +68,12 @@ namespace iMS
 		//     chooses per device).  An explicit setting overrides the automatic choice.
 		virtual void SetMessageSerialisation(bool enable) = 0;
 
-		// Message protocol selection (09-26-015-SPEC-001).  V1 (the default) always uses the v1
-		//     protocol.  AUTO probes the device's protocol info block when a system is initialised
-		//     and uses v2 if the device and the connection type support it.
+		// Message protocol selection (09-26-015-SPEC-001).  AUTO (the default) probes the device's
+		//     protocol info block when a system is initialised or connected and uses v2 if the
+		//     device and the connection type support it.  V1 always uses the v1 protocol.  Set in
+		//     the connection settings file with <protocol>v1</protocol> or <protocol>auto</protocol>.
+		//     On Ethernet, set the preference before scanning: whether to listen for the v1
+		//     interrupt connect-back is decided when connecting.
 		enum class ProtocolPreference { V1, AUTO };
 		virtual void SetProtocolPreference(ProtocolPreference pref) = 0;
 

@@ -343,10 +343,19 @@ namespace {
 
 TEST_F(ProtocolNegotiation, PreferenceV1SendsNoProbe)
 {
+	conn.SetProtocolPreference(IConnectionManager::ProtocolPreference::V1);
 	conn.SetResponder(ProbeDevice(V2Info, V2Info));
 	conn.NegotiateProtocol();
 	EXPECT_EQ(conn.SentCount(), 0u);
 	EXPECT_FALSE(conn.ProtocolV2Active());
+}
+
+// With no preference set, a device that advertises v2 gets v2
+TEST_F(ProtocolNegotiation, DefaultIsAuto)
+{
+	conn.SetResponder(ProbeDevice(V2Info, V2Info));
+	conn.NegotiateProtocol();
+	EXPECT_TRUE(conn.ProtocolV2Active());
 }
 
 TEST_F(ProtocolNegotiation, V1ControllerStaysV1)
