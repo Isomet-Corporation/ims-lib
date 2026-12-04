@@ -49,7 +49,7 @@ The suite does both black-box and white-box testing, in one executable.
 |---|---|---|---|
 | `Hil/PublicApi.*/V1,V2` | `hil_public_api.cpp` | black | Public API queries (identity, clock reference, temperatures, logged hours, VCO, compensation scope), bursts, threads, heartbeat, reconnects. Each test runs under v1 and v2. |
 | `PublicApiCrossProtocol` | `hil_public_api.cpp` | black | The same answers under v1 and v2 |
-| `Hil/PublicBulk.*/V1,V2` | `hil_public_bulk.cpp` | black | Compensation table download and verify, image download, verify and erase, tone buffer download (`--ims-allow-writes`) |
+| `Hil/PublicBulk.*/V1,V2` | `hil_public_bulk.cpp` | black | Compensation table download and verify, image download, verify and erase, tone buffer download, an image played to the end to check that its "image finished" interrupt reaches the application (on v2 inline, with no interrupt port) (`--ims-allow-writes`) |
 | `FirmwareV2.*`, `FirmwareV2Synth.*` | `hil_wire_v2.cpp` | white | The firmware against the v2 spec, over a raw TCP connection: PINFO, the spec test vector, framing errors, every status code, payload and address limits, v1 and v2 on one link, MAX_INFLIGHT, synth relay, reconnections, round-trip times, soak |
 | `Hil/LibraryLink.*/V1,V2`, `LibraryLinkConnections` | `hil_library_link.cpp` | white | The library's connection code over the real link: negotiation, pipelined and multi-threaded requests checked for misattributed replies, reconnects alternating protocols, a second client taking over the device (the library reports `CONNECTION_LOST`), v1/v2 throughput |
 | `Hil/Interactive.*/V1,V2` | `hil_interactive.cpp` | white | Network cable unplugged during traffic (no misattributed replies; traffic resumes, or the library reports `CONNECTION_LOST` and a new connection works); connecting while unplugged fails cleanly, then works once replugged |
@@ -82,8 +82,9 @@ with the right circuitry; without one they are skipped.
   application does. Scanning runs `IMSSystem::Initialise`, which deletes leftover
   enhanced-tone-mode scripts from the synthesiser filesystem, as any application does.
 - **`--ims-allow-writes`:** replaces the synthesiser compensation table and local tone buffer,
-  and adds then erases an image in controller memory. These are volatile: restart the system to
-  restore what it loads at power-on. No RF output change while RF is off.
+  and adds then erases images in controller memory, playing one of them once at 0 % amplitude.
+  These are volatile: restart the system to restore what it loads at power-on. No RF output
+  change while RF is off.
 - Nothing writes EEPROM, the filesystem (beyond the above), startup configuration or firmware.
 - The device serves one message connection at a time. Don't run anything else on the system
   while the tests run.

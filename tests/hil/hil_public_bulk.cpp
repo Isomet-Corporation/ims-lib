@@ -129,6 +129,60 @@ namespace iMS::hil {
 		EXPECT_EQ(log.Count(ToneBufferEvents::DOWNLOAD_ERROR), 0);
 	}
 
+	// An interrupt from the device reaches the application.  The image player learns that playback
+	// has ended only from the controller's SINGLE_IMAGE_FINISHED interrupt (iMSP firmware after
+	// revision 46), so IMAGE_FINISHED arriving proves the interrupt got through: on v1 over the
+	// connect-back to port 28245, on v2 inline on the message connection (with a device that
+	// advertises PVER 2 in discovery the library opens no interrupt port at all).  Amplitude 0
+	// throughout, so the RF output doesn't change.
+	TEST_P(PublicBulk, ImagePlaybackFinishedInterrupt)
+	{
+		constexpr int Points = 1000;
+		constexpr double ClockKHz = 1.0;   // 1000 points at 1 kHz: about 1 s of playback
+		Image img("HIL interrupt test");
+		for (int i = 0; i < Points; i++)
+			img.AddPoint(ImagePoint(FAP(FreqAt((i % 100) / 100.0), 0.0, 0.0)));
+		img.ClockRate(kHz(ClockKHz));
+
+		{
+			ImageDownload dl(ims, img);
+			EventLog log;
+			auto sub = Subscribe(dl, DownloadEvents::Count, log, &ImageDownload::ImageDownloadEventSubscribe, &ImageDownload::ImageDownloadEventUnsubscribe);
+			ASSERT_TRUE(dl.StartDownload());
+			ASSERT_EQ(log.WaitForAny({ DownloadEvents::DOWNLOAD_FINISHED, DownloadEvents::DOWNLOAD_FAIL_MEMORY_FULL,
+				DownloadEvents::DOWNLOAD_FAIL_TRANSFER_ABORT }, 120s), DownloadEvents::DOWNLOAD_FINISHED);
+		}
+
+		{
+			ImagePlayer player(ims, img, ImagePlayer::PlayConfiguration(ImagePlayer::Repeats::NONE));
+			EventLog log;
+			// Subscribing to IMAGE_FINISHED enables the controller's image-finished interrupt
+			auto sub = Subscribe(player, ImagePlayerEvents::Count, log, &ImagePlayer::ImagePlayerEventSubscribe, &ImagePlayer::ImagePlayerEventUnsubscribe);
+
+			const auto start = std::chrono::steady_clock::now();
+			ASSERT_TRUE(player.Play());
+			const bool finished = log.WaitFor(ImagePlayerEvents::IMAGE_FINISHED, 1, 10s);
+			const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+			EXPECT_TRUE(finished) << "no IMAGE_FINISHED within 10 s: the image-finished interrupt didn't reach the library";
+			if (finished) {
+				std::cout << "  " << Points << "-point image at " << ClockKHz << " kHz: IMAGE_FINISHED after " << ms << " ms\n";
+				// Not before the image could have played
+				EXPECT_GE(ms, static_cast<long long>(0.8 * Points / ClockKHz));
+				EXPECT_EQ(log.Count(ImagePlayerEvents::IMAGE_FINISHED), 1);
+			}
+			if (!finished) player.Stop(ImagePlayer::StopStyle::IMMEDIATELY);
+		}
+
+		// Erase the image again
+		ImageTableViewer itv(ims);
+		for (int k = 0; k < itv.Entries(); k++) {
+			if (itv[k].Matches(img)) {
+				EXPECT_TRUE(itv.Erase(static_cast<std::size_t>(k)));
+				break;
+			}
+		}
+	}
+
 	INSTANTIATE_TEST_SUITE_P(Hil, PublicBulk, ::testing::Values(Protocol::V1, Protocol::V2), ProtocolParamName);
 
 }
