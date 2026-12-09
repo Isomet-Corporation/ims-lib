@@ -215,6 +215,9 @@ namespace iMS
 
 	char Message::Parse()
 	{
+		// Under m_parseMutex, like Response(): an application thread can copy the response
+		// while the parser thread is filling it in, and the copy could see a half-built payload
+		std::unique_lock<std::mutex> lock(m_parseMutex);
 		char c = ' ';
 		while (!unparsed_buf.empty())
 		{
@@ -227,6 +230,7 @@ namespace iMS
 
 	void Message::ResetParser()
 	{
+		std::unique_lock<std::mutex> lock(m_parseMutex);
 		m_resp.ResetParser();
 	}
 
