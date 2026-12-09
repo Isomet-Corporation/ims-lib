@@ -317,6 +317,7 @@ namespace iMS::hil {
 
 	TEST(PublicApiCrossProtocol, SameAnswersUnderV1AndV2)
 	{
+		HIL_REQUIRE_V2();
 		std::string why;
 		ASSERT_TRUE(HilSystem::Get().Connect(Protocol::V1, why)) << why;
 		ASSERT_TRUE(HilSystem::Get().System()->Initialise());

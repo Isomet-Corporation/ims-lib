@@ -68,6 +68,7 @@ namespace iMS::hil {
 
 		void SetUp() override
 		{
+			HIL_REQUIRE_ETHERNET();
 			HilSystem::Get().Disconnect();
 			const std::string ip = HilSystem::Get().DeviceIp();
 			ASSERT_FALSE(ip.empty()) << "device IP unknown; pass --ims-ip";
@@ -517,7 +518,7 @@ namespace iMS::hil {
 		void SetUp() override
 		{
 			FirmwareV2::SetUp();
-			if (HasFatalFailure()) return;
+			if (HasFatalFailure() || IsSkipped()) return;
 			if (!SynthPresent()) GTEST_SKIP() << "no synthesiser reachable (RELAY_MAX_INFLIGHT 0)";
 		}
 	};
@@ -805,6 +806,7 @@ namespace iMS::hil {
 
 	TEST(FirmwareConnectBack, DiscoveryAdvertisesProtocolVersion)
 	{
+		HIL_REQUIRE_ETHERNET();
 		HilSystem::Get().Disconnect();
 		std::string why;
 		const std::string reply = DiscoveryReply(HilSystem::Get().DeviceIp(), why);
@@ -817,6 +819,7 @@ namespace iMS::hil {
 	// A host that doesn't listen on 28245 is answered at once, connection after connection
 	TEST(FirmwareConnectBack, AnswersWithoutConnectBack)
 	{
+		HIL_REQUIRE_ETHERNET();
 		HilSystem::Get().Disconnect();
 		if (AdvertisedPver() < 2) GTEST_SKIP() << "the device doesn't advertise PVER 2 when discovered";
 		const std::string ip = HilSystem::Get().DeviceIp();
@@ -846,6 +849,7 @@ namespace iMS::hil {
 	// its connect-back, and its requests answered
 	TEST(FirmwareConnectBack, V1HostAfterV2HostGetsConnectBack)
 	{
+		HIL_REQUIRE_ETHERNET();
 		HilSystem::Get().Disconnect();
 		if (AdvertisedPver() < 2) GTEST_SKIP() << "the device doesn't advertise PVER 2 when discovered";
 		const std::string ip = HilSystem::Get().DeviceIp();

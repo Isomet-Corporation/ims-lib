@@ -8,7 +8,10 @@ namespace iMS::hil {
 
 	struct Config
 	{
-		// Serial number of the system to test ("" = the first system found on Ethernet)
+		// Connection module to scan and test over: CM_ETH (Ethernet, the default), CM_USBSS (CYUSB),
+		// or another name from ConnectionList::Modules()
+		std::string module{ "CM_ETH" };
+		// Serial number of the system to test ("" = the first system found)
 		std::string serial;
 		// Host network interface address to scan from ("" = all interfaces)
 		std::string nic;
@@ -25,7 +28,7 @@ namespace iMS::hil {
 		int soakSeconds{ 10 };
 
 		// Parse "--ims-..." options, removing them from argv; anything not given comes from the
-		// environment (IMS_HIL_SERIAL, IMS_HIL_NIC, IMS_HIL_IP, IMS_HIL_ALLOW_WRITES, IMS_HIL_ALLOW_OUTPUT,
+		// environment (IMS_HIL_CM, IMS_HIL_SERIAL, IMS_HIL_NIC, IMS_HIL_IP, IMS_HIL_ALLOW_WRITES, IMS_HIL_ALLOW_OUTPUT,
 		// IMS_HIL_INTERACTIVE, IMS_HIL_SOAK_SECONDS).  Returns false after printing usage if an
 		// option is malformed or --ims-help was given.
 		bool Parse(int& argc, char** argv);

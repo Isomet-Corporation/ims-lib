@@ -37,6 +37,7 @@ namespace iMS::hil {
 
 	bool Config::Parse(int& argc, char** argv)
 	{
+		if (!Env("IMS_HIL_CM").empty()) module = Env("IMS_HIL_CM");
 		serial = Env("IMS_HIL_SERIAL");
 		nic = Env("IMS_HIL_NIC");
 		deviceIp = Env("IMS_HIL_IP");
@@ -51,7 +52,8 @@ namespace iMS::hil {
 			std::string v;
 			bool hasValue = false;
 			const char* a = argv[i];
-			if (Option(a, "--ims-serial", v, hasValue) && hasValue) serial = v;
+			if (Option(a, "--ims-cm", v, hasValue) && hasValue) module = v;
+			else if (Option(a, "--ims-serial", v, hasValue) && hasValue) serial = v;
 			else if (Option(a, "--ims-nic", v, hasValue) && hasValue) nic = v;
 			else if (Option(a, "--ims-ip", v, hasValue) && hasValue) deviceIp = v;
 			else if (Option(a, "--ims-allow-writes", v, hasValue)) allowWrites = !hasValue || Truthy(v);
@@ -76,7 +78,9 @@ namespace iMS::hil {
 	{
 		std::cerr <<
 			"iMS hardware-in-the-loop tests\n"
-			"  --ims-serial=SN        system to test (default: first found on Ethernet)   [IMS_HIL_SERIAL]\n"
+			"  --ims-cm=MODULE        connection: CM_ETH (default), CM_USBSS (CYUSB), ... [IMS_HIL_CM]\n"
+			"                         Ethernet-only tests are skipped on other modules\n"
+			"  --ims-serial=SN        system to test (default: first found)               [IMS_HIL_SERIAL]\n"
 			"  --ims-nic=A.B.C.D      host interface to scan from (default: all)          [IMS_HIL_NIC]\n"
 			"  --ims-ip=A.B.C.D       device address for wire tests (default: discovered) [IMS_HIL_IP]\n"
 			"  --ims-allow-writes     allow tests that load volatile device memory        [IMS_HIL_ALLOW_WRITES=1]\n"
@@ -89,7 +93,8 @@ namespace iMS::hil {
 
 	void Config::Print() const
 	{
-		std::cout << "[ HIL      ] system " << (serial.empty() ? "(first found)" : serial)
+		std::cout << "[ HIL      ] connection " << module
+			<< ", system " << (serial.empty() ? "(first found)" : serial)
 			<< ", interface " << (nic.empty() ? "(all)" : nic)
 			<< ", memory-write tests " << (allowWrites ? "ON" : "off")
 			<< ", RF output tests " << (allowOutput ? "ON" : "off")

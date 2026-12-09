@@ -66,7 +66,7 @@ namespace iMS::hil {
 		void SetUp() override
 		{
 			ConnectedTest::SetUp();
-			if (HasFatalFailure()) return;
+			if (HasFatalFailure() || IsSkipped()) return;
 			conn = Conn();
 			ASSERT_NE(conn, nullptr);
 			known = ReadKnownRegisters(conn, ims->Synth().IsValid());
@@ -206,6 +206,7 @@ namespace iMS::hil {
 
 	TEST(LibraryLinkConnections, AlternatingProtocolsAcrossReconnects)
 	{
+		HIL_REQUIRE_V2();
 		for (int i = 0; i < 12; i++) {
 			const Protocol p = (i % 2) ? Protocol::V2 : Protocol::V1;
 			SCOPED_TRACE(std::string(Name(p)) + " #" + std::to_string(i));
@@ -224,6 +225,7 @@ namespace iMS::hil {
 	// fail rather than hang, and a new library connection must then work.
 	TEST(LibraryLinkConnections, SecondClientConnects)
 	{
+		HIL_REQUIRE_ETHERNET();
 		std::string why;
 		ASSERT_TRUE(HilSystem::Get().Connect(Protocol::V1, why)) << why;
 		EventLog log;
@@ -281,6 +283,8 @@ namespace iMS::hil {
 	// without its connect-back.  A v1 connection still needs the port (not tested: it would fail).
 	TEST(LibraryLinkConnections, V2ConnectsWithoutInterruptPort)
 	{
+		HIL_REQUIRE_ETHERNET();
+		HIL_REQUIRE_V2();
 		HilSystem::Get().Disconnect();
 		std::string why;
 		const std::string reply = DiscoveryReply(HilSystem::Get().DeviceIp(), why);
@@ -303,6 +307,7 @@ namespace iMS::hil {
 
 	TEST(LibraryLinkConnections, V2FasterOrEqualForPipelinedReads)
 	{
+		HIL_REQUIRE_V2();
 		// Informational: v1 on Ethernet is serialised (one request in flight); v2 pipelines up to
 		// MAX_INFLIGHT.  Reported, and v2 must not be much slower.
 		std::map<Protocol, long long> ms;

@@ -1,7 +1,8 @@
 # Hardware-in-the-loop tests
 
-`ims_hil_tests` runs against a real iMS system on Ethernet. It is built only when asked for,
-and is not registered with ctest, so `ctest` and CI never run it.
+`ims_hil_tests` runs against a real iMS system, on Ethernet by default or over another connection
+module such as USB (CYUSB). It is built only when asked for, and is not registered with ctest, so
+`ctest` and CI never run it.
 
 ## Build
 
@@ -20,7 +21,8 @@ cmake --build build-tests --config Release --target ims_hil_tests
 
 | Option | Environment | Meaning |
 |---|---|---|
-| `--ims-serial=SN` | `IMS_HIL_SERIAL` | System to test (default: the first found on Ethernet) |
+| `--ims-cm=MODULE` | `IMS_HIL_CM` | Connection module: `CM_ETH` (default) or `CM_USBSS` (CYUSB), etc. |
+| `--ims-serial=SN` | `IMS_HIL_SERIAL` | System to test (default: the first found) |
 | `--ims-nic=A.B.C.D` | `IMS_HIL_NIC` | Host interface to scan from (default: all) |
 | `--ims-ip=A.B.C.D` | `IMS_HIL_IP` | Device address for the wire tests (default: from discovery) |
 | `--ims-allow-writes` | `IMS_HIL_ALLOW_WRITES=1` | Run the tests that load volatile device memory |
@@ -29,6 +31,11 @@ cmake --build build-tests --config Release --target ims_hil_tests
 | `--ims-soak=SECONDS` | `IMS_HIL_SOAK_SECONDS` | Length of each soak test (default 10) |
 
 GoogleTest options (`--gtest_filter`, `--gtest_repeat`, `--gtest_output=xml:...`) work as usual.
+
+**Other connections:** with `--ims-cm=CM_USBSS` the suite scans USB only. The raw TCP firmware
+tests (`FirmwareV2*`, `FirmwareConnectBack`), the second-client and interrupt-port tests and the
+cable-unplug tests are Ethernet only and are skipped. CYUSB stays on protocol v1, so every V2 test
+is skipped too; the harness checks at start-up whether the connection negotiates v2.
 
 **Windows Firewall:** the device connects back to the host on TCP 28245 when a message
 connection opens. Firmware that doesn't advertise `PVER: 2` in its discovery reply answers no

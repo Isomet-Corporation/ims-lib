@@ -42,6 +42,7 @@ namespace iMS::hil {
 		void SetUp() override
 		{
 			if (!Settings().interactive) GTEST_SKIP() << "needs an operator; run with --ims-interactive";
+			HIL_REQUIRE_ETHERNET();
 			ConnectedTest::SetUp();
 		}
 

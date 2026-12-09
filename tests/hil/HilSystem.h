@@ -27,8 +27,9 @@ namespace iMS::hil {
 	public:
 		static HilSystem& Get();
 
-		// Scan Ethernet for the system named in the settings.  Returns false, with the reason,
-		// if it isn't found.  The system is left disconnected.
+		// Scan the configured connection module for the system named in the settings, then find
+		// out whether the connection can use protocol v2.  Returns false, with the reason, if the
+		// system isn't found.  The system is left disconnected.
 		bool Discover(std::string& why);
 		void Release();
 
@@ -36,6 +37,10 @@ namespace iMS::hil {
 		// Device IP address (from --ims-ip, else from the discovered port "serial:ip")
 		std::string DeviceIp() const;
 		std::string Serial() const;
+		// The system was found over Ethernet (CM_ETH); the wire tests need it
+		bool IsEthernet() const { return m_ethernet; }
+		// The connection negotiates protocol v2 (false on CYUSB, or with v1 firmware)
+		bool V2Available() const { return m_v2Available; }
 
 		// (Re)connect under the given protocol.  Returns false, with the reason, if the
 		// connection failed or the protocol negotiated isn't the one asked for.
@@ -46,7 +51,15 @@ namespace iMS::hil {
 	private:
 		std::unique_ptr<ConnectionList> m_list;
 		std::shared_ptr<IMSSystem> m_system;
+		bool m_ethernet{ false };
+		bool m_v2Available{ false };
 	};
+
+	// Skip the current test unless the system is on Ethernet / the connection can use v2
+#define HIL_REQUIRE_ETHERNET() \
+	do { if (!::iMS::hil::HilSystem::Get().IsEthernet()) GTEST_SKIP() << "Ethernet only (testing over another connection)"; } while (0)
+#define HIL_REQUIRE_V2() \
+	do { if (!::iMS::hil::HilSystem::Get().V2Available()) GTEST_SKIP() << "the connection doesn't negotiate protocol v2"; } while (0)
 
 	// Fixture base: the system connected under protocol GetParam() for each test
 	class ConnectedTest : public ::testing::TestWithParam<Protocol>
@@ -56,6 +69,7 @@ namespace iMS::hil {
 
 		void SetUp() override
 		{
+			if (GetParam() == Protocol::V2) HIL_REQUIRE_V2();
 			std::string why;
 			ASSERT_TRUE(HilSystem::Get().Connect(GetParam(), why)) << why;
 			ims = HilSystem::Get().System();

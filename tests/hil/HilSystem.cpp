@@ -21,14 +21,17 @@ namespace iMS::hil {
 		const Config& cfg = Settings();
 		m_list = std::make_unique<ConnectionList>();
 
-		// Ethernet only: the other modules would probe serial ports and USB for nothing
+		// One module only: the others would probe serial ports, USB or the network for nothing
 		const auto& modules = m_list->Modules();
-		if (std::find(modules.begin(), modules.end(), "CM_ETH") == modules.end()) {
-			why = "the library has no Ethernet connection module (CM_ETH) on this platform";
+		if (std::find(modules.begin(), modules.end(), cfg.module) == modules.end()) {
+			std::ostringstream have;
+			for (const auto& m : modules) have << " " << m;
+			why = "the library has no connection module " + cfg.module + " on this platform; it has:" + have.str();
 			return false;
 		}
-		for (const auto& m : modules) m_list->Config(m).IncludeInScan = (m == "CM_ETH");
-		if (!cfg.nic.empty()) m_list->Config("CM_ETH").PortMask.push_back(cfg.nic);
+		m_ethernet = (cfg.module == "CM_ETH");
+		for (const auto& m : modules) m_list->Config(m).IncludeInScan = (m == cfg.module);
+		if (m_ethernet && !cfg.nic.empty()) m_list->Config("CM_ETH").PortMask.push_back(cfg.nic);
 
 		const auto found = m_list->Scan();
 		std::ostringstream seen;
@@ -40,7 +43,8 @@ namespace iMS::hil {
 		}
 		if (!m_system) {
 			why = found.empty()
-				? std::string("no iMS system answered the Ethernet discovery broadcast")
+				? (m_ethernet ? std::string("no iMS system answered the Ethernet discovery broadcast")
+					: "no iMS system found on " + cfg.module)
 				: "system " + cfg.serial + " not found; found:" + seen.str();
 			return false;
 		}
@@ -48,6 +52,14 @@ namespace iMS::hil {
 		std::cout << "[ HIL      ] testing " << m_system->ConnPort()
 			<< ": controller " << (m_system->Ctlr().IsValid() ? m_system->Ctlr().Model() : std::string("(none)"))
 			<< ", synthesiser " << (m_system->Synth().IsValid() ? m_system->Synth().Model() : std::string("(none)")) << "\n";
+
+		// Whether v2 is possible depends on the connection module as well as the firmware
+		m_v2Available = true;   // so that Connect tries
+		std::string v2why;
+		m_v2Available = Connect(Protocol::V2, v2why);
+		Disconnect();
+		std::cout << "[ HIL      ] protocol v2 " << (m_v2Available ? std::string("available")
+			: "not available (" + v2why + "): V2 tests will be skipped") << "\n";
 		return true;
 	}
 
@@ -68,7 +80,7 @@ namespace iMS::hil {
 	std::string HilSystem::DeviceIp() const
 	{
 		if (!Settings().deviceIp.empty()) return Settings().deviceIp;
-		if (!m_system) return {};
+		if (!m_system || !m_ethernet) return {};
 		// ConnPort is "serial:ip", with "-n" appended if the same port was found more than once
 		const std::string port = m_system->ConnPort();
 		const auto colon = port.find(':');
@@ -83,6 +95,7 @@ namespace iMS::hil {
 	{
 		if (!m_system) { why = "no system (discovery failed)"; return false; }
 		if (m_system->Open()) m_system->Disconnect();
+		if ((p == Protocol::V2) && !m_v2Available) { why = "the connection doesn't negotiate protocol v2"; return false; }
 
 		auto conn = m_system->Connection();
 		conn->SetProtocolPreference(p == Protocol::V2
