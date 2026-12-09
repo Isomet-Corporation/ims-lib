@@ -131,13 +131,15 @@ namespace iMS::hil {
 		auto sub = Subscribe(sf, SystemFuncEvents::Count, log, &SystemFunc::SystemFuncEventSubscribe, &SystemFunc::SystemFuncEventUnsubscribe);
 
 		sf.StartHeartbeat(50);
+		// Each query waits for its answer: SystemFunc keeps only the latest request of each kind,
+		// so on a slow link (serial: about 15 ms a round trip) a query sent before the previous
+		// one is answered replaces it
 		constexpr int N = 40;
 		for (int i = 0; i < N; i++) {
 			ASSERT_TRUE(sf.GetClockReferenceMode());
-			std::this_thread::sleep_for(10ms);
+			ASSERT_TRUE(log.WaitFor(SystemFuncEvents::MASTER_CLOCK_REF_MODE, i + 1, EventTimeout))
+				<< log.Count(SystemFuncEvents::MASTER_CLOCK_REF_MODE) << " of " << (i + 1);
 		}
-		EXPECT_TRUE(log.WaitFor(SystemFuncEvents::MASTER_CLOCK_REF_MODE, N, EventTimeout + 5s))
-			<< log.Count(SystemFuncEvents::MASTER_CLOCK_REF_MODE) << " of " << N;
 		sf.StopHeartbeat();
 		EXPECT_TRUE(sf.SendHeartbeat());
 	}
@@ -233,9 +235,7 @@ namespace iMS::hil {
 
 		ASSERT_TRUE(diag.UpdateDiagnostics());
 		const int e = log.WaitForAny({ DiagnosticsEvents::DIAGNOSTICS_UPDATE_AVAILABLE, DiagnosticsEvents::DIAG_READ_FAILED }, 10s);
-		// Diagnostics come from an RF amplifier with diagnostics circuitry; without one (the iMS
-		// system alone, or an amplifier without it) no event arrives
-		if (e == -1) GTEST_SKIP() << "no diagnostics event in 10 s: needs an amplifier with diagnostics circuitry";
+		ASSERT_NE(e, -1) << "no diagnostics event in 10 s";
 		EXPECT_EQ(e, DiagnosticsEvents::DIAGNOSTICS_UPDATE_AVAILABLE);
 		if (e == DiagnosticsEvents::DIAGNOSTICS_UPDATE_AVAILABLE) EXPECT_FALSE(diag.GetDiagnosticsData().empty());
 	}
@@ -248,9 +248,7 @@ namespace iMS::hil {
 
 		ASSERT_TRUE(aux.UpdateAnalogIn());
 		const int e = log.WaitForAny({ AuxiliaryEvents::EXT_ANLG_UPDATE_AVAILABLE, AuxiliaryEvents::EXT_ANLG_READ_FAILED }, 10s);
-		// The external analogue inputs are on an amplifier with the right circuitry; without one no
-		// event arrives
-		if (e == -1) GTEST_SKIP() << "no analogue input event in 10 s: needs an amplifier with external analogue circuitry";
+		ASSERT_NE(e, -1) << "no analogue input event in 10 s";
 		EXPECT_EQ(e, AuxiliaryEvents::EXT_ANLG_UPDATE_AVAILABLE);
 		if (e == AuxiliaryEvents::EXT_ANLG_UPDATE_AVAILABLE) EXPECT_EQ(aux.GetAnalogData().size(), 2u);
 	}

@@ -153,7 +153,7 @@ namespace iMS
 				double value = ((double)((*iter) & 0xFFF) * 100.0 / 4095.0);
 				switch (channel++) {
 				case EXTADC_ch1: m_measurements[EXT_ANLG_INPUT::A] = value; break;
-				case EXTADC_ch2: m_measurements[EXT_ANLG_INPUT::A] = value; break;
+				case EXTADC_ch2: m_measurements[EXT_ANLG_INPUT::B] = value; break;
 				}
 			}
 
