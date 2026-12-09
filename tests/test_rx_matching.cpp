@@ -846,6 +846,28 @@ TEST_F(RxMatching, MalformedFrameDiscardedAtEndOfTransfer)
 	ExpectGood(ReadAndWait());
 }
 
+// A byte that looks like a frame ID but whose LEN is longer than any v1 reply (here 0x49, as
+// inside the data of a damaged frame, then LEN 0x300; the other bytes are not frame IDs) is
+// dropped at once: the following reply matches straight away, rather than being swallowed as its
+// data until the stale-frame timeout.
+TEST_F(RxMatching, ImpossibleLengthDroppedAndNextReplyMatched)
+{
+	conn.SetResponder([](const Bytes&) { return Bytes{}; });
+	conn.ClearSentFrames();
+	const Sent a = Read();
+	ASSERT_TRUE(conn.WaitForSent(1, 1s));
+	const std::vector<Bytes> reqs = conn.SentFrames();
+
+	const auto t0 = std::chrono::steady_clock::now();
+	conn.InjectRx(Bytes{ 0x49, 0x11, 0x22, 0x00, 0x03, 0x33, 0x44 } + CM_TEST::OkResponse(reqs[0], Value16(ValueFor(a.addr))));
+	ExpectGood(a);
+	EXPECT_LT(std::chrono::steady_clock::now() - t0, 100ms);   // without the check: ~210 ms (the stale-frame timeout)
+	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1));
+
+	conn.SetResponder([this](const Bytes& req) { return device(req); });
+	ExpectGood(ReadAndWait());
+}
+
 // Complete frames split over transfers are not discarded when the stream is v1 (each transfer is
 // processed in turn, and only a frame left incomplete at the end of a transfer is dropped)
 TEST_F(RxMatching, CompleteFramesInTransfersMatched)

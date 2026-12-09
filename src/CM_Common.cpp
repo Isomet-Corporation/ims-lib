@@ -551,6 +551,16 @@ namespace iMS {
 
             if (m_glblRx.size() < HeaderLen) break;
             const std::size_t len = static_cast<std::size_t>(m_glblRx[3]) | (static_cast<std::size_t>(m_glblRx[4]) << 8);
+            // No v1 reply carries more than PAYLOAD_MAX_LENGTH bytes, so a longer LEN means this
+            // byte only looks like a frame ID (such as 0x49 inside the data of a damaged frame).
+            // Waiting for LEN bytes would swallow the frames that follow until the stale-frame
+            // timeout: drop the byte and look for the next frame instead.
+            if (len > IOReport::PAYLOAD_MAX_LENGTH) {
+                if (!dropped) firstDropped = static_cast<int>(id);
+                ++dropped;
+                m_glblRx.pop_front();
+                continue;
+            }
             const std::size_t total = HeaderLen + len + CrcLen;
             if (m_glblRx.size() < total) break;
 
