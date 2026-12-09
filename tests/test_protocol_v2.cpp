@@ -666,6 +666,19 @@ TEST_F(ProtocolV2Link, ZeroPaddingBetweenFramesIgnored)
 	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
 }
 
+// On v2 a frame split across transfers is received: the end of a transfer isn't used to discard a
+// partial frame (a USB read can end inside a v2 frame), the delimiters frame it
+TEST_F(ProtocolV2Link, FrameSplitAcrossTransfersReceived)
+{
+	auto a = conn.SendMsg(CtrlrRegRead(0x47));
+	const Bytes reply = ReplyTo(SentHeader(0), Status::OK, Value16(0x47));
+	conn.InjectRxTransfer(Bytes(reply.begin(), reply.begin() + 6));
+	conn.InjectRxTransfer(Bytes(reply.begin() + 6, reply.end()) + Bytes(3, Delimiter));
+	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(a), 0x47);
+	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
+}
+
 // 0xA5 inside a frame is data, not a start of frame
 TEST_F(ProtocolV2Link, SofValueInsideFrameIsData)
 {

@@ -355,6 +355,12 @@ namespace iMS {
             m_msgRegistry.clear();
 			while (!m_queue.empty()) m_queue.pop_front();
 			pImpl->FreeReads();
+			{
+				// Before the threads start: data pushed once they run belongs to this connection
+				std::scoped_lock<std::mutex> lck{ m_rxmutex };
+				m_rxCharQueue.clear();
+				m_rxTransfers.clear();
+			}
 
 			// Start Report Sending Thread
 			senderThread = std::thread(&CM_CYUSB::MessageSender, this);
@@ -510,7 +516,8 @@ namespace iMS {
 	// Replies (and, on protocol v2, interrupts) arrive on the control IN endpoint, one transfer per
 	// frame, padded with zeros to a multiple of 4 bytes.  A pool of reads is kept posted on it, each
 	// large enough for the largest v2 frame, and completed reads go into the shared receive stream in
-	// arrival order.  The common matcher then pairs each reply with its request, as it does for the
+	// arrival order, a transfer at a time so that the stream can use the transfer ends to discard a
+	// malformed v1 frame (CM_Common::EndOfTransfer).  The common matcher then pairs each reply with its request, as it does for the
 	// other connection types: the device doesn't always reply in request order (controller replies
 	// can overtake synthesiser replies), so the read a reply lands in says nothing about which
 	// request it answers.
@@ -543,8 +550,7 @@ namespace iMS {
 				if (ok && (ctx->bufLen > 0)) {
 					buf.resize(ctx->bufLen);
 					pImpl->condenseBuffer(buf);
-					std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
-					m_rxCharQueue.insert(m_rxCharQueue.end(), buf.begin(), buf.end());
+					PushRxTransfer(buf.data(), buf.size());
 					received = true;
 				}
 				else if (!ok) failed = true;
@@ -552,8 +558,6 @@ namespace iMS {
 				ctx->Buffer = nullptr;
 			}
 
-			// Signal Parser thread
-			if (received) m_rxcond.notify_one();
 			// Don't spin re-posting reads that fail at once (device gone)
 			if (failed && !received) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
@@ -795,13 +799,7 @@ namespace iMS {
 			// Into the shared receive stream, which parses v1 and v2 interrupt frames.  Each transfer
 			// is a whole frame and is added at once, so it can't split a reply.
 			interruptData.resize(bufLen);
-			{
-				std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
-				m_rxCharQueue.insert(m_rxCharQueue.end(), interruptData.begin(), interruptData.end());
-			}
-
-            // Signal Parser thread
-			m_rxcond.notify_one();
+			PushRxTransfer(interruptData.data(), interruptData.size());
 		}
 	}
 

@@ -820,6 +820,51 @@ TEST_F(RxMatching, ZeroPaddedRepliesMatched)
 	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
 }
 
+// A transport that carries each frame in its own transfer (CYUSB): a malformed v1 frame, whose LEN
+// promises more data than its transfer holds, is discarded at the end of its transfer instead of
+// swallowing the start of the next reply
+TEST_F(RxMatching, MalformedFrameDiscardedAtEndOfTransfer)
+{
+	conn.SetResponder([](const Bytes&) { return Bytes{}; });   // replies injected below
+	conn.ClearSentFrames();
+	const Sent a = Read(), b = Read();
+	ASSERT_TRUE(conn.WaitForSent(2, 1s));
+	const std::vector<Bytes> reqs = conn.SentFrames();
+
+	Bytes bad = CM_TEST::OkResponse(reqs[0], Value16(ValueFor(a.addr)));
+	bad[3] = 40;                                   // LEN: 40 data bytes, but only 2 follow
+	bad.resize((bad.size() + 3) / 4 * 4, 0x00);    // padded, as USB transfers are
+	conn.InjectRxTransfer(bad);
+	conn.InjectRxTransfer(CM_TEST::OkResponse(reqs[1], Value16(ValueFor(b.addr))));
+
+	ExpectGood(b);
+	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1));
+	EXPECT_EQ(conn.WaitForStatus(a.handle, 2s), Message::Status::TIMEOUT_ON_RXCV);
+	ExpectNotMisattributed(a);
+
+	conn.SetResponder([this](const Bytes& req) { return device(req); });
+	ExpectGood(ReadAndWait());
+}
+
+// Complete frames split over transfers are not discarded when the stream is v1 (each transfer is
+// processed in turn, and only a frame left incomplete at the end of a transfer is dropped)
+TEST_F(RxMatching, CompleteFramesInTransfersMatched)
+{
+	conn.SetResponder([](const Bytes&) { return Bytes{}; });
+	conn.ClearSentFrames();
+	const Sent a = Read(), b = Read();
+	ASSERT_TRUE(conn.WaitForSent(2, 1s));
+	const std::vector<Bytes> reqs = conn.SentFrames();
+
+	// Two replies in one transfer, then padding on its own
+	conn.InjectRxTransfer(CM_TEST::OkResponse(reqs[0], Value16(ValueFor(a.addr)))
+		+ CM_TEST::OkResponse(reqs[1], Value16(ValueFor(b.addr))));
+	conn.InjectRxTransfer(Bytes(4, 0x00));
+	ExpectGood(a);
+	ExpectGood(b);
+	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Limits: the late-reply window, freeing completed messages, and the match window
 // ---------------------------------------------------------------------------------------------

@@ -763,6 +763,32 @@ namespace iMS {
         }
     }
 
+    void CM_Common::PushRxTransfer(const std::uint8_t* data, std::size_t n)
+    {
+        {
+            std::scoped_lock<std::mutex> lck{ m_rxmutex };
+            m_rxTransfers.emplace_back(data, data + n);
+        }
+        m_rxcond.notify_one();
+    }
+
+    // The transport delivers each device frame in a transfer of its own (CYUSB: one USB transfer per
+    // frame, padded with zeros), and ProcessRxStream has taken every complete frame.  On v1, frames
+    // are delimited only by their LEN field, so bytes left over mean a malformed frame (one whose LEN
+    // promises more data than it carries): without this, it would swallow the start of the next
+    // frame.  Discarding it at the end of its transfer restores the protection the transfer gave.
+    // Not on v2: SOF and the 0x00 delimiters already limit a bad frame to itself, and a read can
+    // legitimately end inside a v2 frame (a transfer of exactly the read's packet multiple).
+    void CM_Common::EndOfTransfer()
+    {
+        if (m_protoV2.load() || m_glblRx.empty()) return;
+        const int first = static_cast<int>(m_glblRx.front());
+        BOOST_LOG_SEV(lg::get(), sev::warning) << "Discarded an incomplete frame at the end of a transfer ("
+            << m_glblRx.size() << " byte(s), first 0x" << std::hex << std::setfill('0') << std::setw(2) << first << ")";
+        PushEvent<int>(MessageEvents::UNEXPECTED_RX_CHAR, first);
+        m_glblRx.clear();
+    }
+
     // Protocol v2 receive stream (09-26-015-SPEC-001 section 3, draft 0.12): a frame is
     // 0x00 | SOF | COBS(...) | 0x00.  Between frames 0x00 is ignored (padding, flushes, glitches)
     // and a frame starts only on SOF; inside a frame every non-zero byte is data, up to the next
@@ -1124,28 +1150,37 @@ namespace iMS {
 		while (DeviceIsOpen)
 		{
 
-			// Grab any outstanding characters from the queue
+			// Grab any outstanding characters and transfers from the queues
             std::deque<char> localCopy;
+            std::deque<std::vector<std::uint8_t>> transfers;
             {
                 std::unique_lock<std::mutex> lck{ m_rxmutex };
 
                 m_rxcond.wait_for(lck, std::chrono::milliseconds(10), [&] {
-                    return (!m_rxCharQueue.empty() || !DeviceIsOpen);
+                    return (!m_rxCharQueue.empty() || !m_rxTransfers.empty() || !DeviceIsOpen);
                 });
                 if (!m_rxCharQueue.empty()) {
                     std::swap(localCopy, m_rxCharQueue);
+                }
+                if (!m_rxTransfers.empty()) {
+                    std::swap(transfers, m_rxTransfers);
                 }
                 if (!DeviceIsOpen) break;
             }
 
 			// Do some message management
-            if (!localCopy.empty()) m_lastRxTime = HRClock::now();
+            if (!localCopy.empty() || !transfers.empty()) m_lastRxTime = HRClock::now();
             m_glblRx.insert(m_glblRx.end(),
                std::make_move_iterator(localCopy.begin()),
                std::make_move_iterator(localCopy.end()));
 
             // Split the shared receive stream into frames and route each to its message
             ProcessRxStream();
+            for (const auto& t : transfers) {
+                m_glblRx.insert(m_glblRx.end(), t.begin(), t.end());
+                ProcessRxStream();
+                EndOfTransfer();
+            }
 
             // Parse data delivered directly to messages (USB transfers, interrupts received on
             // a separate channel)

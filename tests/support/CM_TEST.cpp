@@ -58,6 +58,7 @@ namespace iMS {
 		{
 			std::scoped_lock lk(m_rxmutex);
 			m_rxCharQueue.clear();
+			m_rxTransfers.clear();
 		}
 		DeviceIsOpen = true;
 		senderThread = std::thread(&CM_TEST::MessageSender, this);

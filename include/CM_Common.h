@@ -185,6 +185,12 @@ namespace iMS {
 		std::deque<char> m_rxCharQueue;
 		mutable std::mutex m_rxmutex;
 		std::condition_variable m_rxcond;
+		// Received data from a transport that carries each device frame in its own transfer (CYUSB),
+		//	one entry per transfer, under m_rxmutex.  The ends of the transfers are used to
+		//	resynchronise the v1 receive stream (EndOfTransfer).  Add with PushRxTransfer; a
+		//	connection type that uses it clears it in Connect, before starting its threads.
+		std::deque<std::vector<std::uint8_t>> m_rxTransfers;
+		void PushRxTransfer(const std::uint8_t* data, std::size_t n);
 		virtual void ResponseReceiver() = 0;
 
 		// Message List Manager Thread
@@ -260,6 +266,9 @@ namespace iMS {
         static bool ResponseMatches(const ReportFields& req, const std::vector<std::uint8_t>& frame);
         void MarkResponseLost(const std::shared_ptr<Message>& m);
         void ProcessRxStream();
+        // A transfer from m_rxTransfers has been processed: on v1, bytes still buffered are the start
+        //  of a frame that can't be completed, and are discarded
+        void EndOfTransfer();
         std::vector<std::shared_ptr<Message>> OutstandingMessages();
 
         // Messages that timed out but whose response may still arrive.  They stay first in line
