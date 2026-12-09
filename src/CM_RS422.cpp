@@ -136,6 +136,8 @@ namespace iMS {
 #else
 				port = names[i];
 #endif
+				// The registry can return the name padded with NULs or spaces ("COM7  ")
+				port.erase(port.find_last_not_of(std::string(" \t\0", 3)) + 1);
 				if (!this->PortMask.empty())
 				{
 					// User supplied a mask list. Check if this interface is included
