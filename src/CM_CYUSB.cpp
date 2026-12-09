@@ -55,12 +55,13 @@ namespace iMS {
 	public:
 		static const int MaxPacketSize = 4 * (((IOReport::PAYLOAD_MAX_LENGTH + IOReport::OVERHEAD_MAX_LENGTH) / 4) + 1);
 		static const int MaxUSBBufferSize = 1024;
+		// Reads kept posted on the control IN endpoint
+		static const std::size_t ReadsPending = 16;
 
 		OVERLAPPED *OvLap;
 		PUCHAR context;
 		LONG bufLen;
 		std::vector<uint8_t> *Buffer;
-		MessageHandle handle;
 
 		USBContext();
 		~USBContext();
@@ -106,9 +107,14 @@ namespace iMS {
 		void expandBuffer(std::vector<uint8_t>& buf);
 		void condenseBuffer(std::vector<uint8_t>& buf);
 
+		// Reads posted on the control IN endpoint, oldest first (receiver thread only)
 		std::deque<std::shared_ptr<USBContext>> m_rxBuf;
-		mutable std::mutex m_rxBufmutex;
-		std::condition_variable m_rxBufcond;
+		void FreeReads()
+		{
+			// Only once the device is closed (which cancels them) or before the threads start
+			for (auto& ctx : m_rxBuf) delete ctx->Buffer;
+			m_rxBuf.clear();
+		}
 
         FastTransfer* m_fti = nullptr;
 
@@ -166,23 +172,10 @@ namespace iMS {
 		}*/
 	}
 
-	// Inverse operation for returned data: the device pads each reply with zeros to a multiple of
-	// 4 bytes.  A v1 frame says how long it is, so the padding is removed before the bytes join the
-	// receive stream, where it would be reported as unexpected characters.
+	// Inverse operation for returned data.  (The zeros the device pads each transfer with are left
+	// in: the receive stream ignores 0x00 between frames.)
 	void CM_CYUSB::Impl::condenseBuffer(std::vector<uint8_t>& buf)
 	{
-		constexpr std::size_t HeaderLen = 7;   // ID, HDR, CONTEXT, LEN(2), ADDR(2)
-		constexpr std::size_t CrcLen = 2;
-		if (buf.size() >= HeaderLen) {
-			const std::uint8_t id = buf[0];
-			if ((id == static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_SYNTH)) ||
-				(id == static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_CTRLR)) ||
-				(id == static_cast<std::uint8_t>(ReportTypes::INTERRUPT_REPORT_ID_CTRLR)))
-			{
-				const std::size_t total = HeaderLen + (static_cast<std::size_t>(buf[3]) | (static_cast<std::size_t>(buf[4]) << 8)) + CrcLen;
-				if (total <= buf.size()) buf.resize(total);
-			}
-		}
 		// For pre v1.1.23 iMSP where only bottom byte was used
 		/*while (buf.size() % 4) buf.push_back(0);
 		for (std::vector<uint8_t>::iterator it = buf.begin(); it != buf.end(); )
@@ -361,11 +354,7 @@ namespace iMS {
 			// Clear Message Lists
             m_msgRegistry.clear();
 			while (!m_queue.empty()) m_queue.pop_front();
-			while (!pImpl->m_rxBuf.empty()) {
-				// Left over from the last connection; closing the device cancelled them
-				delete pImpl->m_rxBuf.front()->Buffer;
-				pImpl->m_rxBuf.pop_front();
-			}
+			pImpl->FreeReads();
 
 			// Start Report Sending Thread
 			senderThread = std::thread(&CM_CYUSB::MessageSender, this);
@@ -439,6 +428,7 @@ namespace iMS {
 			pImpl->USBDevice->Close();
 
 			// Clear Up
+			pImpl->FreeReads();
 		}
 
 	}
@@ -469,17 +459,6 @@ namespace iMS {
             // Get HostReport bytes and send to device
             std::vector<uint8_t> b = m->SerialStream();
             pImpl->expandBuffer(b);
-
-            std::shared_ptr<USBContext> inContext = std::make_shared<USBContext>();
-            inContext->handle = m->getMessageHandle();
-            inContext->Buffer = new std::vector<uint8_t>(USBContext::MaxPacketSize, 0);  // Create a default buffer to write received data to
-            inContext->bufLen = USBContext::MaxPacketSize;
-
-            {
-                std::unique_lock<std::mutex> rxlck{ pImpl->m_rxBufmutex };
-                inContext->context = pImpl->Ept.cInEpt->BeginDataXfer((PUCHAR)&((*(inContext->Buffer))[0]), inContext->bufLen, inContext->OvLap);
-                pImpl->m_rxBuf.push_back(inContext);
-            }
 
             USBContext outContext;
             outContext.Buffer = &b;
@@ -525,63 +504,58 @@ namespace iMS {
                 m->setStatus(Message::Status::SENT);
             }
             ResetEvent(outContext.OvLap->hEvent);
-
-            // Indicate to receive thread that a receive transfer has been started
-            if (m->getStatus() == Message::Status::SENT) {
-                pImpl->m_rxBufcond.notify_one();
-            }
 		}
 	}
 
-	// Each request posts a read on the control IN endpoint (MessageSender), and the device answers
-	// each request with one transfer, padded with zeros to a multiple of 4 bytes.  The driver fills
-	// the pending reads in the order they were posted, but the replies don't always come in request
-	// order (controller replies can overtake synthesiser replies), so the read a reply lands in says
-	// nothing about which request it answers.  The replies go into the shared receive stream in
-	// arrival order instead, and the common matcher pairs each with its request, as it does for the
-	// other connection types.
+	// Replies (and, on protocol v2, interrupts) arrive on the control IN endpoint, one transfer per
+	// frame, padded with zeros to a multiple of 4 bytes.  A pool of reads is kept posted on it, each
+	// large enough for the largest v2 frame, and completed reads go into the shared receive stream in
+	// arrival order.  The common matcher then pairs each reply with its request, as it does for the
+	// other connection types: the device doesn't always reply in request order (controller replies
+	// can overtake synthesiser replies), so the read a reply lands in says nothing about which
+	// request it answers.
 	void CM_CYUSB::ResponseReceiver()
 	{
+		auto post = [&]() {
+			auto ctx = std::make_shared<USBContext>();
+			ctx->Buffer = new std::vector<uint8_t>(USBContext::MaxUSBBufferSize, 0);
+			ctx->bufLen = USBContext::MaxUSBBufferSize;
+			ctx->context = pImpl->Ept.cInEpt->BeginDataXfer((PUCHAR)&((*ctx->Buffer)[0]), ctx->bufLen, ctx->OvLap);
+			pImpl->m_rxBuf.push_back(ctx);
+		};
+
 		while (DeviceIsOpen == true)
 		{
-			// Wait for the oldest pending read without holding the lock, so the sender can post more
-			std::shared_ptr<USBContext> oldest;
-			{
-				std::unique_lock<std::mutex> lck{ pImpl->m_rxBufmutex };
-				if (pImpl->m_rxBuf.empty()) {
-					pImpl->m_rxBufcond.wait_for(lck, std::chrono::milliseconds(100));
-					continue;
-				}
-				oldest = pImpl->m_rxBuf.front();
-			}
-			if (WaitForSingleObject(oldest->OvLap->hEvent, 10) != WAIT_OBJECT_0) continue;
+			while (pImpl->m_rxBuf.size() < USBContext::ReadsPending) post();
 
-			// Take every completed read, oldest first
-			bool received = false;
-			{
-				std::unique_lock<std::mutex> lck{ pImpl->m_rxBufmutex };
-				while (!pImpl->m_rxBuf.empty() && HasOverlappedIoCompleted(pImpl->m_rxBuf.front()->OvLap))
-				{
-					std::shared_ptr<USBContext> ctx = pImpl->m_rxBuf.front();
-					pImpl->m_rxBuf.pop_front();
+			// The driver fills the reads in the order they were posted
+			if (WaitForSingleObject(pImpl->m_rxBuf.front()->OvLap->hEvent, 10) != WAIT_OBJECT_0) continue;
 
-					std::vector<uint8_t>& buf = *ctx->Buffer;
-					const bool ok = pImpl->Ept.cInEpt->FinishDataXfer((PUCHAR)&buf[0], ctx->bufLen, ctx->OvLap, ctx->context);
-					ResetEvent(ctx->OvLap->hEvent);
-					if (ok && (ctx->bufLen > 0)) {
-						buf.resize(ctx->bufLen);
-						pImpl->condenseBuffer(buf);
-						std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
-						m_rxCharQueue.insert(m_rxCharQueue.end(), buf.begin(), buf.end());
-						received = true;
-					}
-					delete ctx->Buffer;
-					ctx->Buffer = nullptr;
+			bool received = false, failed = false;
+			while (!pImpl->m_rxBuf.empty() && HasOverlappedIoCompleted(pImpl->m_rxBuf.front()->OvLap))
+			{
+				std::shared_ptr<USBContext> ctx = pImpl->m_rxBuf.front();
+				pImpl->m_rxBuf.pop_front();
+
+				std::vector<uint8_t>& buf = *ctx->Buffer;
+				const bool ok = pImpl->Ept.cInEpt->FinishDataXfer((PUCHAR)&buf[0], ctx->bufLen, ctx->OvLap, ctx->context);
+				ResetEvent(ctx->OvLap->hEvent);
+				if (ok && (ctx->bufLen > 0)) {
+					buf.resize(ctx->bufLen);
+					pImpl->condenseBuffer(buf);
+					std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
+					m_rxCharQueue.insert(m_rxCharQueue.end(), buf.begin(), buf.end());
+					received = true;
 				}
+				else if (!ok) failed = true;
+				delete ctx->Buffer;
+				ctx->Buffer = nullptr;
 			}
 
 			// Signal Parser thread
 			if (received) m_rxcond.notify_one();
+			// Don't spin re-posting reads that fail at once (device gone)
+			if (failed && !received) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 	}
 
@@ -818,14 +792,13 @@ namespace iMS {
 			}
 			if (DeviceIsOpen == false) break;
 
-			//std::cout << "Received an interrupt!" << std::endl;
-			std::shared_ptr<Message> m = std::make_shared<Message>(HostReport());
-			m->setStatus(Message::Status::INTERRUPT);
+			// Into the shared receive stream, which parses v1 and v2 interrupt frames.  Each transfer
+			// is a whole frame and is added at once, so it can't split a reply.
 			interruptData.resize(bufLen);
-			m->AddBuffer(interruptData);
-
-			// Place in list for processing by receive thread
-            m_msgRegistry.addMessage(m->getMessageHandle(), m);        
+			{
+				std::scoped_lock<std::mutex> rxlck{ m_rxmutex };
+				m_rxCharQueue.insert(m_rxCharQueue.end(), interruptData.begin(), interruptData.end());
+			}
 
             // Signal Parser thread
 			m_rxcond.notify_one();

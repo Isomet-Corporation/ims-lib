@@ -802,6 +802,24 @@ TEST_F(RxMatching, InterruptChannelDoesNotDisturbReplies)
 	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1));
 }
 
+// Replies padded with zeros to a multiple of 4 bytes (as CYUSB delivers them) are matched as
+// usual, and the padding isn't reported as unexpected characters
+TEST_F(RxMatching, ZeroPaddedRepliesMatched)
+{
+	conn.SetResponder([this](const Bytes& req) {
+		Bytes reply = device(req);
+		reply.resize((reply.size() + 3) / 4 * 4 + 4, 0x00);
+		return reply;
+	});
+	conn.HoldTransmit(true);
+	std::vector<Sent> sent;
+	for (int i = 0; i < 8; i++) sent.push_back(Read());
+	conn.HoldTransmit(false);
+
+	for (auto& s : sent) ExpectGood(s);
+	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Limits: the late-reply window, freeing completed messages, and the match window
 // ---------------------------------------------------------------------------------------------

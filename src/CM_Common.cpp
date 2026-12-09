@@ -522,7 +522,9 @@ namespace iMS {
     //    lost their responses.  Older messages for the other target are still waiting.
 
     // Extract the next complete frame from the shared receive stream.  Bytes that can't start a
-    // frame are discarded.  Returns false if no complete frame is buffered yet.
+    // frame are discarded; 0x00 is discarded silently, because it is padding (CYUSB pads every
+    // transfer to a multiple of 4 bytes), as in protocol v2 (spec section 3).  Returns false if no
+    // complete frame is buffered yet.
     bool CM_Common::ExtractFrame(std::vector<std::uint8_t>& frame, bool& crcOk)
     {
         constexpr std::size_t HeaderLen = 7;   // ID, HDR, CONTEXT, LEN(2), ADDR(2)
@@ -533,6 +535,10 @@ namespace iMS {
 
         while (!m_glblRx.empty()) {
             const std::uint8_t id = m_glblRx.front();
+            if (id == 0x00) {
+                m_glblRx.pop_front();
+                continue;
+            }
             if ((id != static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_SYNTH)) &&
                 (id != static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_CTRLR)) &&
                 (id != static_cast<std::uint8_t>(ReportTypes::INTERRUPT_REPORT_ID_CTRLR)))

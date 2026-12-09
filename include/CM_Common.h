@@ -98,8 +98,8 @@ namespace iMS {
 		void ReportConnectionLost(const std::string& why);
 		std::atomic<bool> m_connLost{ false };
 
-		// Protocol v2 needs responses to arrive in the shared receive stream (m_rxCharQueue).
-		//	Connection types that deliver responses to messages directly return false.
+		// Protocol v2 needs responses to arrive in the shared receive stream (m_rxCharQueue), as
+		//	they do for every connection type.  A connection type that can't carry v2 returns false.
 		virtual bool SupportsProtocolV2() const { return true; }
 		// Switch the current connection to protocol v2 with the device's advertised limits
 		void EnableProtocolV2(const ProtocolV2::ProtocolInfo& info);
