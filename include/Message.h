@@ -50,6 +50,10 @@ namespace iMS
 		enum class Status { UNSENT, SENT, SEND_ERROR, TIMEOUT_ON_SEND, RX_PARTIAL, INTERRUPT, RX_OK, CANCELLED, TIMEOUT_ON_RXCV, RX_ERROR_VALID, RX_ERROR_INVALID, PROCESSED_INTERRUPT };
 
 		void setStatus(const Status s);
+		// UNSENT -> SENT, atomically.  For a sender thread once a request has gone: the reply may
+		//	already have been processed by then, and its status must not be overwritten.  Returns
+		//	false (and changes nothing) if the status was no longer UNSENT.
+		bool markSent();
 		Status getStatus() const;
 		std::string getStatusText() const;
 		MessageHandle getMessageHandle() const;

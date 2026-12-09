@@ -391,9 +391,7 @@ namespace iMS {
                 }
             } while (totalBytesWritten < b.size());
 
-            if (m->getStatus() == Message::Status::UNSENT) {
-                m->setStatus(Message::Status::SENT);
-            }
+            m->markSent();
 		}
 	}
 

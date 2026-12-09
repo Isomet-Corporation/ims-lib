@@ -84,6 +84,16 @@ namespace iMS
 			s != Message::Status::INTERRUPT;
 	}
 
+	bool Message::markSent()
+	{
+		if (m_status.load(std::memory_order_acquire) != Status::UNSENT) return false;
+		// The send time first: once the status reads SENT, the parser thread times the message
+		//	from it.  (If the reply wins the race below, setStatus has just set it too.)
+		markSendTime();
+		Status expected = Status::UNSENT;
+		return m_status.compare_exchange_strong(expected, Status::SENT, std::memory_order_acq_rel);
+	}
+
 	void Message::setStatus(const Message::Status s)
 	{
         if ((m_status.load(std::memory_order_acquire) == Status::UNSENT) && (s > Status::UNSENT)) {

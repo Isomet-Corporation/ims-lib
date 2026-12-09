@@ -1074,9 +1074,7 @@ static std::string logErrorString(int err = INT_MAX) {
             }
 
 
-            if (m->getStatus() == Message::Status::UNSENT) {
-                m->setStatus(Message::Status::SENT);
-            }
+            m->markSent();
 
 #else
             outContext->bufLen = (unsigned long)outContext->Buffer->size();
@@ -1146,7 +1144,7 @@ static std::string logErrorString(int err = INT_MAX) {
                 }
 
                 if (outContext->BytesXfer >= outContext->bufLen) {
-                    m->setStatus(Message::Status::SENT);
+                    m->markSent();
                 }
             }
 #endif

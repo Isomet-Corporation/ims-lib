@@ -561,9 +561,7 @@ namespace iMS {
             } 
             CloseHandle(osWrite.hEvent);
 
-            if (m->getStatus() == Message::Status::UNSENT) {
-                m->setStatus(Message::Status::SENT);
-            } else if (m->getStatus() == Message::Status::SEND_ERROR) {
+            if (!m->markSent() && (m->getStatus() == Message::Status::SEND_ERROR)) {
                 mMsgEvent.Trigger<int>(this, MessageEvents::SEND_ERROR, m->getMessageHandle());
             }
 		}

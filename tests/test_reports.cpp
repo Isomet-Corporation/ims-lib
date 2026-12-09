@@ -84,3 +84,18 @@ TEST(FWVersion, PrintsWithoutVersionData)
 	EXPECT_EQ(good.str().rfind("2.5.115  ", 0), 0u) << good.str();
 	EXPECT_NE(good.str().find("2026"), std::string::npos) << good.str();
 }
+
+// A sender marks its request sent once it has gone; by then the reply may already have been
+// processed, and its status must not be overwritten
+TEST(Message, MarkSentOnlyFromUnsent)
+{
+	Message fresh{ HostReport(HostReport::Actions::CTRLR_REG, HostReport::Dir::READ, 0) };
+	EXPECT_TRUE(fresh.markSent());
+	EXPECT_EQ(fresh.getStatus(), Message::Status::SENT);
+	EXPECT_FALSE(fresh.markSent());
+
+	Message answered{ HostReport(HostReport::Actions::CTRLR_REG, HostReport::Dir::READ, 0) };
+	answered.setStatus(Message::Status::RX_OK);
+	EXPECT_FALSE(answered.markSent());
+	EXPECT_EQ(answered.getStatus(), Message::Status::RX_OK);
+}

@@ -506,9 +506,7 @@ namespace iMS {
             } while (!HasOverlappedIoCompleted(outContext.OvLap));
 
             pImpl->Ept.cOutEpt->FinishDataXfer((PUCHAR)&((*(outContext.Buffer))[0]), outContext.bufLen, outContext.OvLap, outContext.context);
-            if (m->getStatus() == Message::Status::UNSENT) {
-                m->setStatus(Message::Status::SENT);
-            }
+            m->markSent();
             ResetEvent(outContext.OvLap->hEvent);
 		}
 	}
