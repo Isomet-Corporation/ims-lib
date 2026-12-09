@@ -40,6 +40,7 @@ namespace iMS::hil {
 		if (!Env("IMS_HIL_CM").empty()) module = Env("IMS_HIL_CM");
 		serial = Env("IMS_HIL_SERIAL");
 		nic = Env("IMS_HIL_NIC");
+		port = Env("IMS_HIL_PORT");
 		deviceIp = Env("IMS_HIL_IP");
 		allowWrites = Truthy(Env("IMS_HIL_ALLOW_WRITES"));
 		allowOutput = Truthy(Env("IMS_HIL_ALLOW_OUTPUT"));
@@ -55,6 +56,7 @@ namespace iMS::hil {
 			if (Option(a, "--ims-cm", v, hasValue) && hasValue) module = v;
 			else if (Option(a, "--ims-serial", v, hasValue) && hasValue) serial = v;
 			else if (Option(a, "--ims-nic", v, hasValue) && hasValue) nic = v;
+			else if (Option(a, "--ims-port", v, hasValue) && hasValue) port = v;
 			else if (Option(a, "--ims-ip", v, hasValue) && hasValue) deviceIp = v;
 			else if (Option(a, "--ims-allow-writes", v, hasValue)) allowWrites = !hasValue || Truthy(v);
 			else if (Option(a, "--ims-allow-output", v, hasValue)) allowOutput = !hasValue || Truthy(v);
@@ -78,10 +80,11 @@ namespace iMS::hil {
 	{
 		std::cerr <<
 			"iMS hardware-in-the-loop tests\n"
-			"  --ims-cm=MODULE        connection: CM_ETH (default), CM_USBSS (CYUSB), ... [IMS_HIL_CM]\n"
+			"  --ims-cm=MODULE        connection: CM_ETH (default), CM_USBSS, CM_SERIAL... [IMS_HIL_CM]\n"
 			"                         Ethernet-only tests are skipped on other modules\n"
 			"  --ims-serial=SN        system to test (default: first found)               [IMS_HIL_SERIAL]\n"
 			"  --ims-nic=A.B.C.D      host interface to scan from (default: all)          [IMS_HIL_NIC]\n"
+			"  --ims-port=PORT        port to scan on other modules, e.g. COM7 (default: all) [IMS_HIL_PORT]\n"
 			"  --ims-ip=A.B.C.D       device address for wire tests (default: discovered) [IMS_HIL_IP]\n"
 			"  --ims-allow-writes     allow tests that load volatile device memory        [IMS_HIL_ALLOW_WRITES=1]\n"
 			"  --ims-allow-output     allow tests that change the RF output               [IMS_HIL_ALLOW_OUTPUT=1]\n"
@@ -96,6 +99,7 @@ namespace iMS::hil {
 		std::cout << "[ HIL      ] connection " << module
 			<< ", system " << (serial.empty() ? "(first found)" : serial)
 			<< ", interface " << (nic.empty() ? "(all)" : nic)
+			<< ", port " << (port.empty() ? "(all)" : port)
 			<< ", memory-write tests " << (allowWrites ? "ON" : "off")
 			<< ", RF output tests " << (allowOutput ? "ON" : "off")
 			<< ", interactive tests " << (interactive ? "ON" : "off")

@@ -21,9 +21,10 @@ cmake --build build-tests --config Release --target ims_hil_tests
 
 | Option | Environment | Meaning |
 |---|---|---|
-| `--ims-cm=MODULE` | `IMS_HIL_CM` | Connection module: `CM_ETH` (default) or `CM_USBSS` (CYUSB), etc. |
+| `--ims-cm=MODULE` | `IMS_HIL_CM` | Connection module: `CM_ETH` (default), `CM_USBSS` (CYUSB), `CM_SERIAL` (RS422), etc. |
 | `--ims-serial=SN` | `IMS_HIL_SERIAL` | System to test (default: the first found) |
 | `--ims-nic=A.B.C.D` | `IMS_HIL_NIC` | Host interface to scan from (default: all) |
+| `--ims-port=PORT` | `IMS_HIL_PORT` | Port to scan on a non-Ethernet module, e.g. `COM7` (default: every port) |
 | `--ims-ip=A.B.C.D` | `IMS_HIL_IP` | Device address for the wire tests (default: from discovery) |
 | `--ims-allow-writes` | `IMS_HIL_ALLOW_WRITES=1` | Run the tests that load volatile device memory |
 | `--ims-allow-output` | `IMS_HIL_ALLOW_OUTPUT=1` | Reserved for tests that change the RF output (none yet) |
@@ -32,10 +33,11 @@ cmake --build build-tests --config Release --target ims_hil_tests
 
 GoogleTest options (`--gtest_filter`, `--gtest_repeat`, `--gtest_output=xml:...`) work as usual.
 
-**Other connections:** with `--ims-cm=CM_USBSS` the suite scans USB only. The raw TCP firmware
+**Other connections:** with `--ims-cm=CM_USBSS` the suite scans USB only; with
+`--ims-cm=CM_SERIAL --ims-port=COM7` it scans that serial port only. The raw TCP firmware
 tests (`FirmwareV2*`, `FirmwareConnectBack`), the second-client and interrupt-port tests and the
-cable-unplug tests are Ethernet only and are skipped. CYUSB stays on protocol v1, so every V2 test
-is skipped too; the harness checks at start-up whether the connection negotiates v2.
+cable-unplug tests are Ethernet only and are skipped. The harness checks at start-up whether the
+connection negotiates v2, and skips the V2 tests if it doesn't.
 
 **Windows Firewall:** the device connects back to the host on TCP 28245 when a message
 connection opens. Firmware that doesn't advertise `PVER: 2` in its discovery reply answers no

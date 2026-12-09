@@ -32,6 +32,7 @@ namespace iMS::hil {
 		m_ethernet = (cfg.module == "CM_ETH");
 		for (const auto& m : modules) m_list->Config(m).IncludeInScan = (m == cfg.module);
 		if (m_ethernet && !cfg.nic.empty()) m_list->Config("CM_ETH").PortMask.push_back(cfg.nic);
+		if (!m_ethernet && !cfg.port.empty()) m_list->Config(cfg.module).PortMask.push_back(cfg.port);
 
 		const auto found = m_list->Scan();
 		std::ostringstream seen;
