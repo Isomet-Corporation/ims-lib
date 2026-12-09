@@ -183,6 +183,9 @@ namespace iMS {
 		mutable std::mutex dl_list_mutex;
         std::condition_variable dl_list_cv;     // signals when dl_list has room        
         size_t dl_list_watermark = 16;          // tune this to the link capacity (messages)
+        // Set by the destructor to release a download waiting for room in dl_list: that wait
+        // holds the download worker's mutex, so LazyWorker::stop can't clear 'running' first
+        bool stopping{ false };                 // guarded by dl_list_mutex
 
         LazyWorker downloadWorker;
         LazyWorker rxWorker;
@@ -218,6 +221,16 @@ namespace iMS {
 	}
 
 	ToneBufferDownload::Impl::~Impl() {
+		// Release a download waiting for room, then stop both workers before the members they
+		// use are destroyed
+		{
+			std::lock_guard<std::mutex> dllck{ dl_list_mutex };
+			stopping = true;
+		}
+		dl_list_cv.notify_all();
+		downloadWorker.stop();
+		rxWorker.stop();
+
 		// Unsubscribe listener
         with_locked(m_ims, [this](std::shared_ptr<IMSSystem> ims) {         
             auto conn = ims->Connection();
@@ -427,23 +440,23 @@ namespace iMS {
 
 				iorpt = new HostReport(HostReport::Actions::SYNTH_REG, HostReport::Dir::WRITE, SYNTH_REG_ProgSyncDig);
 				iorpt->Payload<std::vector<std::uint8_t>>(ltb_data);
-				MessageHandle h = conn->SendMsg(*iorpt);
-				delete iorpt;
 
-                // THROTTLE: wait until dl_list has room (atomically)
+                // THROTTLE: wait until dl_list has room, then send and list the message under the
+                // list's lock, so its response can't be processed (and discarded) before it is listed
                 {
                     std::unique_lock<std::mutex> dllck{ dl_list_mutex };
                     dl_list_cv.wait(dllck, [&]() {
-                        return (!running) || (dl_list.size() < dl_list_watermark);
+                        return (!running) || stopping || (dl_list.size() < dl_list_watermark);
                     });
-                    if (!running) {
-                        // optionally clean up or break out to terminate quickly
+                    if (!running || stopping) {
                         dllck.unlock();
+                        delete iorpt;
                         break;
                     }
+                    MessageHandle h = conn->SendMsg(*iorpt);
                     dl_list.push_back(h);
-                    // dllck.unlock(); // unlocks at scope exit
                 }
+				delete iorpt;
 
 				ltb_data.clear();
 
@@ -463,17 +476,17 @@ namespace iMS {
 				// Send message to program entry into an LTB index
 				iorpt = new HostReport(HostReport::Actions::SYNTH_REG, HostReport::Dir::WRITE, SYNTH_REG_ProgLocal);
 				iorpt->Payload<std::uint16_t>(static_cast<std::uint16_t>(index++));
-				h2 = conn->SendMsg(*iorpt);
-				delete iorpt;
 
 				++it;
 
-				// Add message handles to download list so we can check the responses
+				// Send and add to the download list under the list's lock (see above)
 				{
 				    std::unique_lock<std::mutex> dllck{ dl_list_mutex };
+				    h2 = conn->SendMsg(*iorpt);
         			if ((it == last) || ((index - offset) >= length)) dl_final = h2;
         			dl_list.push_back(h2);
                 }
+				delete iorpt;
 
 				// Not a great hack: adding a gap ensures packets aren't coalesced (even with TCP_NODELAY enabled)
 				//std::this_thread::sleep_for(std::chrono::milliseconds(5));
