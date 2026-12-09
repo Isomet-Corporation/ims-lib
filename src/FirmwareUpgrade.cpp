@@ -75,6 +75,7 @@ namespace iMS
 		UpgradeTarget m_target;
 
 		bool downloaderRunning{ false };
+		bool downloadRequested{ false };    // guarded by m_dlmutex
 		std::thread downloadThread;
 		mutable std::mutex m_dlmutex;
 		std::condition_variable m_dlcond;
@@ -122,7 +123,10 @@ namespace iMS
 	FirmwareUpgrade::Impl::~Impl() 
 	{
 		// Unblock worker thread
-		downloaderRunning = false;
+		{
+			std::lock_guard<std::mutex> lck{ m_dlmutex };
+			downloaderRunning = false;
+		}
 		m_dlcond.notify_one();
 		downloadThread.join();
 	}
@@ -197,6 +201,7 @@ namespace iMS
 
             p_Impl->VerifyOnly = false;
 
+            p_Impl->downloadRequested = true;   // m_dlmutex is held
             p_Impl->m_dlcond.notify_one();
             return true;
         }).value_or(false);
@@ -236,6 +241,7 @@ namespace iMS
 
             p_Impl->VerifyOnly = true;
 
+            p_Impl->downloadRequested = true;   // m_dlmutex is held
             p_Impl->m_dlcond.notify_one();
             return true;
         }).value_or(false);        
@@ -442,7 +448,10 @@ namespace iMS
 		
 		while (downloaderRunning) {
 			std::unique_lock<std::mutex> lck{ m_dlmutex };
-			m_dlcond.wait(lck);
+			// Wait for a request, not just a notification, which is lost if it comes while
+			// this thread isn't waiting (such as just after it starts)
+			m_dlcond.wait(lck, [this]() { return downloadRequested || !downloaderRunning; });
+			downloadRequested = false;
 
 			// Allow thread to terminate 
 			if (!downloaderRunning) break;

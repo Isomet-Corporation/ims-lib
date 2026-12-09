@@ -1262,9 +1262,13 @@ namespace iMS
 
 		while (true) {
     		std::unique_lock<std::mutex> lck{ mtx };
-            cond.wait(lck);
+            // Check the lists, not just the notification: a response queued while this thread
+            // was busy notifies no one
+            cond.wait(lck, [this, &running]() {
+                return !running || !rxok_list.empty() || !rxerr_list.empty();
+            });
 
-            // Allow thread to terminate 
+            // Allow thread to terminate
 			if (!running) break;
 
 			while (!rxok_list.empty())
