@@ -53,6 +53,19 @@ if(NOT WIN32)
 endif()
 
 # ---------------------------------------------------------------------------
+# Hardware-in-the-loop tests (-DIMSLIB_BUILD_HIL_TESTS=ON).  Need a real iMS system on the
+# network, so they are run by hand and deliberately NOT registered with ctest: CI never runs
+# them.  See hil/README.md.
+# ---------------------------------------------------------------------------
+if(IMSLIB_BUILD_HIL_TESTS)
+    add_subdirectory(hil)
+endif()
+
+if(NOT IMSLIB_BUILD_TESTS)
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
 # Test executable
 # ---------------------------------------------------------------------------
 add_executable(ims_unit_tests
@@ -60,6 +73,7 @@ add_executable(ims_unit_tests
     test_reports.cpp
     test_cm_common.cpp
     test_rx_matching.cpp
+    test_protocol_v2.cpp
 )
 
 # On Windows the hardware database and default settings are Win32 resources, looked up in the
@@ -74,6 +88,8 @@ target_link_libraries(ims_unit_tests PRIVATE ims_testable GTest::gtest_main)
 # ---------------------------------------------------------------------------
 # Code coverage (GCC/Clang): -DIMSLIB_COVERAGE=ON, then run the tests and gcovr.
 # Optimisation is turned off for the instrumented code so lines and branches map to source.
+# Counters are updated atomically: the connection code runs sender and parser threads at once,
+# and plain counter updates from both can collide, giving counts gcovr rejects as negative.
 # ---------------------------------------------------------------------------
 option(IMSLIB_COVERAGE "Instrument the library and tests for code coverage (GCC/Clang)" OFF)
 if(IMSLIB_COVERAGE)
@@ -81,7 +97,7 @@ if(IMSLIB_COVERAGE)
         message(FATAL_ERROR "IMSLIB_COVERAGE needs GCC or Clang")
     endif()
     foreach(_t ims_testable ims_unit_tests)
-        target_compile_options(${_t} PRIVATE -O0 -g --coverage)
+        target_compile_options(${_t} PRIVATE -O0 -g --coverage -fprofile-update=atomic)
         target_link_options(${_t} PRIVATE --coverage)
     endforeach()
     message(STATUS "Tests: code coverage instrumentation on")

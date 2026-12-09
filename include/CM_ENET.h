@@ -74,6 +74,10 @@ namespace iMS
 		void ResponseReceiver();
 		void MemoryTransfer();
 		void InterruptReceiver();
+
+		// Warns if a connection opened without the interrupt connect-back didn't end up on protocol
+		//	v2 with inline interrupts: the device's interrupts can't reach the host then
+		void ProtocolNegotiated() override;
 	};
 
 }

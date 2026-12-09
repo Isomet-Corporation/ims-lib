@@ -189,3 +189,73 @@ TEST_F(CmTest, DISABLED_LongInterruptRaisesEvent)
 	conn.InjectRx(CM_TEST::InterruptFrame(0x0003, { 1, 2, 3, 4, 5, 6 }));
 	EXPECT_TRUE(events.WaitFor(MessageEvents::INTERRUPT_RECEIVED, 1));
 }
+
+// --- Responses reordered across targets ------------------------------------------------------
+//
+// The controller answers its own requests at once but relays synthesiser requests, so a
+// controller reply can overtake earlier synthesiser requests (seen on an iMSP with v1 pipelined
+// on Ethernet).  Order holds within each target.  Every request must still get its own reply.
+
+class CrossTargetReorder : public CmTest, public ::testing::WithParamInterface<Protocol>
+{
+protected:
+	// Send the requests, hold every reply, then deliver all controller replies before all
+	// synthesiser replies, and check each request got the value for its own address
+	void Run(const std::vector<bool>& synth)
+	{
+		// v2: a window big enough for every request to be sent before any reply arrives
+		if (GetParam() == Protocol::V2) conn.UseProtocolV2(64);
+		std::vector<Bytes> ctrlrReplies, synthReplies;
+		std::mutex mtx;
+		conn.SetResponder([&](const Bytes& req) {
+			const auto r = CM_TEST::ParseRequest(req);
+			const Bytes reply = CM_TEST::OkResponse(req, Value16(static_cast<std::uint16_t>(0x1000 + r.addr)));
+			std::scoped_lock l(mtx);
+			(IsSynth(r) ? synthReplies : ctrlrReplies).push_back(reply);
+			return Bytes{};
+		});
+
+		std::vector<std::pair<MessageHandle, std::uint16_t>> sent;
+		for (std::size_t i = 0; i < synth.size(); i++) {
+			const auto addr = static_cast<std::uint16_t>(0x20 + i);
+			sent.push_back({ conn.SendMsg(synth[i] ? SynthRegRead(addr) : CtrlrRegRead(addr)), addr });
+		}
+		ASSERT_TRUE(conn.WaitForSent(synth.size(), 2s));
+
+		Bytes block;
+		{
+			std::scoped_lock l(mtx);
+			for (auto& r : ctrlrReplies) block.insert(block.end(), r.begin(), r.end());
+			for (auto& r : synthReplies) block.insert(block.end(), r.begin(), r.end());
+		}
+		conn.InjectRx(block);
+
+		for (auto& s : sent) {
+			EXPECT_EQ(conn.WaitForStatus(s.first, 2s), Message::Status::RX_OK) << "address " << s.second;
+			EXPECT_EQ(ValueOf(s.first), 0x1000 + s.second) << "address " << s.second;
+		}
+	}
+
+	static bool IsSynth(const CM_TEST::Request& r)
+	{
+		return r.v2 ? (r.space & 0x7F) == 1 : r.space == static_cast<std::uint8_t>(ReportTypes::HOST_REPORT_ID_SYNTH);
+	}
+};
+
+TEST_P(CrossTargetReorder, ControllerRepliesOvertakeSynthRequests)
+{
+	Run({ true, false, true, false, true, false, true, false });
+}
+
+// More synthesiser requests ahead of a controller request than the matcher's lookahead
+TEST_P(CrossTargetReorder, ControllerReplyBehindLongSynthBacklog)
+{
+	std::vector<bool> synth(40, true);
+	synth.push_back(false);
+	synth.push_back(true);
+	synth.push_back(false);
+	Run(synth);
+}
+
+INSTANTIATE_TEST_SUITE_P(, CrossTargetReorder, ::testing::Values(Protocol::V1, Protocol::V2),
+	[](const ::testing::TestParamInfo<Protocol>& i) { return std::string(Name(i.param)); });

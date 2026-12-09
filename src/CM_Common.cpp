@@ -26,6 +26,7 @@
 #include "ReportManipulation.h"
 
 #include <algorithm>
+#include <random>
 #include <sstream>
 #include <iostream>
 #include <iomanip>
@@ -44,6 +45,25 @@ namespace iMS {
 	void DebugLogReportTrace(std::shared_ptr<Message> msg)
 	{
 		std::stringstream ss;
+
+		// Protocol v2: decode both directions; keep the raw request bytes for comparison with captures
+		if (msg->getSeq() >= 0) {
+			const std::vector<std::uint8_t>& wire = msg->SerialStream();
+			ProtocolV2::Header hdr;
+			std::vector<std::uint8_t> payload;
+			const auto result = ProtocolV2::DecodeWireFrame(wire, hdr, payload);
+			if (result == ProtocolV2::DecodeResult::OK)
+				BOOST_LOG_SEV(lg::get(), sev::trace) << "H->D v2: " << ProtocolV2::Describe(hdr, payload);
+			else
+				BOOST_LOG_SEV(lg::get(), sev::trace) << "H->D v2: (cannot decode: " << ProtocolV2::DecodeResultName(result) << ")";
+			BOOST_LOG_SEV(lg::get(), sev::trace) << "H->D v2 wire: " << ProtocolV2::Hex(wire);
+
+			const std::string& rx = msg->getRxTrace();
+			BOOST_LOG_SEV(lg::get(), sev::trace) << "D->H v2: " << (rx.empty() ? std::string("(no response)") : rx);
+			if (!rx.empty())
+				BOOST_LOG_SEV(lg::get(), sev::trace) << "D->H v2 wire: " << ProtocolV2::Hex(msg->getRxWire());
+			return;
+		}
 
 		if ((msg->getStatus() != Message::Status::INTERRUPT) && (msg->getStatus() != Message::Status::PROCESSED_INTERRUPT)) {
 			ss << "H->D: ";
@@ -79,6 +99,14 @@ namespace iMS {
 		return DeviceIsOpen;
 	}
 
+	void CM_Common::ReportConnectionLost(const std::string& why)
+	{
+		if (m_connLost.exchange(true)) return;
+		m_status.store(_ConnectionStatus::LOST);
+		BOOST_LOG_SEV(lg::get(), sev::error) << "Connection lost: " << why;
+		mMsgEvent.Trigger<int>(this, MessageEvents::CONNECTION_LOST, 0);
+	}
+
 	void CM_Common::SetMessageSerialisation(bool enable)
 	{
 		m_serialiseOverride.store(enable ? 1 : 0);
@@ -99,6 +127,287 @@ namespace iMS {
 		while (DeviceIsOpen && !m->waitForCompletion(std::chrono::milliseconds(50))) {}
 	}
 
+	static bool IsSynthTargetV2(const Message& m)
+	{
+		return (m.getSeq() >= 0) && (ProtocolV2::TargetFromV1(m.RequestFields()) == ProtocolV2::Target::SYNTH);
+	}
+
+	// Called by the sender thread before transmitting m.  Blocks while the requests in flight
+	// fill the device's MAX_INFLIGHT window, or, for a synthesiser-target request, while the
+	// synthesiser requests in flight fill RELAY_MAX_INFLIGHT.  Keeping to the relay window
+	// stops the controller holding later requests behind a waiting synth request (spec §8.2).
+	bool CM_Common::AwaitSendWindow(const std::shared_ptr<Message>& m)
+	{
+		if (!m_protoV2.load() || (m->getSeq() < 0)) return true;   // v1 frames (the probe) aren't windowed
+		const int window = m_v2Window.load();
+		if (window <= 0) return true;
+		// RELAY_MAX_INFLIGHT is 0 when no synth was reachable at connect; the controller then
+		//	answers NO_TARGET at once, so one at a time is enough
+		const int relayWindow = std::max(m_v2RelayWindow.load(), 1);
+		const bool synth = IsSynthTargetV2(*m);
+
+		std::unique_lock<std::mutex> lk{ m_inflightmutex };
+
+		// A request resent after BUSY kept its place in the windows
+		if (std::find(m_inflight.begin(), m_inflight.end(), m) != m_inflight.end()) {
+			lk.unlock();
+			std::scoped_lock tx{ m_txmutex };
+			if (m_retriesQueued > 0) --m_retriesQueued;
+			return true;
+		}
+
+		for (;;) {
+			m_inflight.erase(std::remove_if(m_inflight.begin(), m_inflight.end(),
+				[](const std::shared_ptr<Message>& x) { return x->isComplete(); }), m_inflight.end());
+
+			std::shared_ptr<Message> blocker;
+			if (m_inflight.size() >= static_cast<std::size_t>(window))
+				blocker = m_inflight.front();
+			else if (synth) {
+				int n = 0;
+				for (const auto& x : m_inflight) {
+					if (IsSynthTargetV2(*x) && (++n == 1)) blocker = x;
+				}
+				if (n < relayWindow) blocker = nullptr;
+			}
+			if (!blocker || !DeviceIsOpen) break;
+
+			lk.unlock();
+			{
+				// A request answered BUSY is due to be resent: it goes first, and m goes back in the
+				//	queue behind it (it may be what m is waiting for)
+				std::scoped_lock tx{ m_txmutex };
+				if (m_retriesQueued > 0) {
+					m_queue.insert(m_queue.begin() + static_cast<std::ptrdiff_t>(m_retriesQueued), m);
+					return false;
+				}
+			}
+			blocker->waitForCompletion(std::chrono::milliseconds(50));
+			lk.lock();
+		}
+		m_inflight.push_back(m);
+		return true;
+	}
+
+	// m was answered BUSY (spec §6: not executed, may be retried).  Schedule a resend with a new
+	// SEQ unless it has been answered BUSY for longer than BusyRetryLimit.  Returns false if the
+	// BUSY should be delivered to the caller instead.
+	bool CM_Common::ScheduleBusyRetry(const std::shared_ptr<Message>& m, std::uint16_t seq)
+	{
+		const auto now = HRClock::now();
+		std::scoped_lock tx{ m_txmutex };
+		auto it = m_busySince.emplace(m->getMessageHandle(), now).first;
+		if ((now - it->second) > ProtocolV2::BusyRetryLimit) {
+			m_busySince.erase(it);
+			return false;
+		}
+		ReleaseSeq(seq);
+		m->setStatus(Message::Status::UNSENT);
+		m_busyRetries.push_back({ m, now + ProtocolV2::BusyRetryDelay });
+		return true;
+	}
+
+	// Parser thread: put requests whose BUSY retry delay has passed at the front of the send queue,
+	// oldest first, each with a new SEQ
+	void CM_Common::ServiceBusyRetries()
+	{
+		bool queued = false;
+		{
+			std::scoped_lock tx{ m_txmutex };
+			for (auto it = m_busySince.begin(); it != m_busySince.end();) {
+				auto m = m_msgRegistry.findMessage(it->first);
+				if (!m || m->isComplete()) it = m_busySince.erase(it);
+				else ++it;
+			}
+			if (m_busyRetries.empty()) return;
+
+			const auto now = HRClock::now();
+			std::vector<std::shared_ptr<Message>> due;
+			m_busyRetries.erase(std::remove_if(m_busyRetries.begin(), m_busyRetries.end(), [&](const BusyRetry& r) {
+				if (r.due > now) return false;
+				due.push_back(r.msg);
+				return true;
+			}), m_busyRetries.end());
+			std::sort(due.begin(), due.end(), [](const std::shared_ptr<Message>& a, const std::shared_ptr<Message>& b) {
+				return a->getMessageHandle() < b->getMessageHandle();
+			});
+
+			for (auto it = due.rbegin(); it != due.rend(); ++it) {
+				const auto& m = *it;
+				std::uint16_t seq;
+				if (!AllocateSeq(m, seq)) {
+					BOOST_LOG_SEV(lg::get(), sev::error) << "Msg (" << m->getMessageHandle() << "): no free sequence number to resend after BUSY";
+					m->setStatus(Message::Status::SEND_ERROR);
+					continue;
+				}
+				m->setSeq(seq);
+				m->SetWireStream(ProtocolV2::EncodeRequest(m->RequestFields(), m->RequestPayload(), seq));
+				m_queue.push_front(m);
+				++m_retriesQueued;
+				queued = true;
+				BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << m->getMessageHandle() << "): resending after BUSY as SEQ " << seq;
+			}
+		}
+		if (queued) m_txcond.notify_one();
+	}
+
+	std::chrono::milliseconds CM_Common::ResponseTimeout(const Message& m) const
+	{
+		// v2 synth-target requests: outlast the controller's relay timeout so that its
+		//	TARGET_TIMEOUT answer arrives before the host gives up (spec §8.4)
+		if (IsSynthTargetV2(m))
+			return std::max(rxTimeout, ProtocolV2::SynthTargetMinTimeout);
+		return rxTimeout;
+	}
+
+	// --- Protocol selection -----------------------------------------------------------------
+
+	void CM_Common::SetProtocolPreference(ProtocolPreference pref)
+	{
+		m_protocolPref.store(static_cast<int>(pref));
+	}
+
+	// Read the protocol info block with a v1 register read.  'answered' is true if the device
+	// sent any response (a v1 device answers with zeros).
+	ProtocolV2::ProtocolInfo CM_Common::ReadProtocolInfo(HostReport::Actions action, bool& answered)
+	{
+		HostReport rpt(action, HostReport::Dir::READ, ProtocolV2::InfoBase);
+		ReportFields f = rpt.Fields();
+		f.len = static_cast<std::uint16_t>(ProtocolV2::InfoWords * 2);
+		rpt.Fields(f);
+		const DeviceReport r = SendMsgBlocking(rpt);
+
+		answered = r.Done();
+		if (!r.Done() || r.RxCRC() || r.GeneralError() || r.TxTimeout() || r.TxCRC())
+			return ProtocolV2::ProtocolInfo();
+		return ProtocolV2::ProtocolInfo::Parse(r.Payload<std::vector<std::uint16_t>>());
+	}
+
+	// Choose the protocol for this connection (09-26-015-SPEC-001 section 7.1).  Every
+	// connection starts on v1; the probe itself uses v1 register reads.
+	void CM_Common::NegotiateProtocol()
+	{
+		ChooseProtocol();
+		ProtocolNegotiated();
+	}
+
+	void CM_Common::ChooseProtocol()
+	{
+		m_protoV2.store(false);
+		m_v2Window.store(0);
+		m_v2RelayWindow.store(0);
+
+		if (static_cast<ProtocolPreference>(m_protocolPref.load()) != ProtocolPreference::AUTO) {
+			BOOST_LOG_SEV(lg::get(), sev::debug) << "Message protocol: v1 (set by preference)";
+			return;
+		}
+		if (!DeviceIsOpen) return;
+		if (!SupportsProtocolV2()) {
+			BOOST_LOG_SEV(lg::get(), sev::info) << "Message protocol: v1 (" << Ident() << " connections support v1 only)";
+			return;
+		}
+
+		// A controller decides for the whole link: it relays synthesiser frames itself.  Only if no
+		// controller answers is a directly connected synthesiser probed.
+		bool answered = false;
+		std::string who = "controller";
+		ProtocolV2::ProtocolInfo info = ReadProtocolInfo(HostReport::Actions::CTRLR_REG, answered);
+		if (!answered) {
+			who = "synthesiser";
+			info = ReadProtocolInfo(HostReport::Actions::SYNTH_REG, answered);
+		}
+
+		if (info.SupportsV2()) {
+			BOOST_LOG_SEV(lg::get(), sev::info) << "Message protocol: v2 (" << who << ": " << info.Describe() << ")";
+			EnableProtocolV2(info);
+		}
+		else {
+			BOOST_LOG_SEV(lg::get(), sev::info) << "Message protocol: v1 (" << who
+				<< (answered ? " does not advertise v2" : " did not answer the protocol probe") << ")";
+		}
+	}
+
+	void CM_Common::EnableProtocolV2(const ProtocolV2::ProtocolInfo& info)
+	{
+		m_protoInfo = info;
+		m_v2MaxEncoded = ProtocolV2::MaxEncodedLen(std::max(info.maxPayload, info.relayMaxPayload));
+		m_v2Window.store(info.maxInflight);
+		m_v2RelayWindow.store(info.relayMaxInflight);
+		{
+			// Start at a random SEQ so a stale reply from an earlier session can't match
+			std::scoped_lock lk{ m_seqmutex };
+			std::random_device rd;
+			m_nextSeq = static_cast<std::uint16_t>(rd() & 0xFFFF);
+		}
+		m_protoV2.store(true);
+	}
+
+	ProtocolV2::ProtocolInfo CM_Common::NegotiatedProtocolInfo() const
+	{
+		return m_protoV2.load() ? m_protoInfo : ProtocolV2::ProtocolInfo();
+	}
+
+	// Fresh protocol state for a new connection: v1 until negotiated
+	void CM_Common::ResetProtocolState()
+	{
+		m_protoV2.store(false);
+		m_v2Window.store(0);
+		m_v2RelayWindow.store(0);
+		{
+			std::scoped_lock lk{ m_seqmutex };
+			m_seqMap.clear();
+		}
+		{
+			std::scoped_lock lk{ m_inflightmutex };
+			m_inflight.clear();
+		}
+		{
+			std::scoped_lock tx{ m_txmutex };
+			for (auto& r : m_busyRetries) r.msg->setStatus(Message::Status::CANCELLED);
+			m_busyRetries.clear();
+			m_busySince.clear();
+			m_retriesQueued = 0;
+		}
+		m_lastIntrSeq = -1;
+	}
+
+	bool CM_Common::AllocateSeq(const std::shared_ptr<Message>& m, std::uint16_t& seq)
+	{
+		std::scoped_lock lk{ m_seqmutex };
+		if (m_seqMap.size() > 0xFFFF) return false;
+		while (m_seqMap.count(m_nextSeq)) ++m_nextSeq;
+		seq = m_nextSeq++;
+		m_seqMap[seq] = m;
+		return true;
+	}
+
+	std::shared_ptr<Message> CM_Common::FindSeq(std::uint16_t seq)
+	{
+		std::scoped_lock lk{ m_seqmutex };
+		auto it = m_seqMap.find(seq);
+		return (it == m_seqMap.end()) ? nullptr : it->second;
+	}
+
+	void CM_Common::ReleaseSeq(std::uint16_t seq)
+	{
+		std::scoped_lock lk{ m_seqmutex };
+		m_seqMap.erase(seq);
+	}
+
+	// A SEQ stays reserved while its message is outstanding or waiting for a late response, so
+	// it can never be reused for a request whose reply could be confused with it
+	void CM_Common::ReleaseCompletedSeqs()
+	{
+		std::scoped_lock lk{ m_seqmutex };
+		for (auto it = m_seqMap.begin(); it != m_seqMap.end();) {
+			const auto& m = it->second;
+			if (m->isComplete() && (m_lateWaiting.find(m->getMessageHandle()) == m_lateWaiting.end()))
+				it = m_seqMap.erase(it);
+			else
+				++it;
+		}
+	}
+
 	MessageHandle CM_Common::SendMsg(HostReport const& Rpt)
 	{
 		if (DeviceIsOpen)
@@ -112,8 +421,27 @@ namespace iMS {
                 std::unique_lock <std::mutex> txlck{ m_txmutex };
 				std::shared_ptr<Message> m = std::make_shared<Message>(Rpt);
 				hnd = m->getMessageHandle();
+
+				if (m_protoV2.load()) {
+					// Protocol v2: give the message a SEQ and encode it for the wire
+					std::uint16_t seq;
+					if (!AllocateSeq(m, seq)) {
+						BOOST_LOG_SEV(lg::get(), sev::error) << "Msg (" << hnd << "): no free sequence number";
+						m->setStatus(Message::Status::SEND_ERROR);
+						m_msgRegistry.addMessage(hnd, m);
+						return hnd;
+					}
+					const std::vector<std::uint8_t> payload = m->RequestPayload();
+					if (payload.size() > m_protoInfo.maxPayload) {
+						BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << hnd << "): payload of " << payload.size()
+							<< " bytes exceeds the device maximum of " << m_protoInfo.maxPayload;
+					}
+					m->setSeq(seq);
+					m->SetWireStream(ProtocolV2::EncodeRequest(m->RequestFields(), payload, seq));
+				}
+
 				m_msgRegistry.addMessage(hnd, m);
-				m_queue.push(m);
+				m_queue.push_back(m);
 			}
 			// Notify Worker
 			m_txcond.notify_one();
@@ -181,17 +509,22 @@ namespace iMS {
     }
 
     // Response matching for connections that deliver all responses in one byte stream (Ethernet,
-    // FTDI, RS422).  The device answers every request exactly once and in order, but the protocol
-    // has no sequence number, so the stream is split into complete frames and each frame is given
-    // to the oldest outstanding message whose request it matches:
+    // FTDI, RS422).  The device answers every request exactly once, in order for each target
+    // (controller or synthesiser), but a controller response can overtake an earlier synthesiser
+    // request that the controller is still relaying.  The protocol has no sequence number, so the
+    // stream is split into complete frames and each frame is given to the oldest outstanding
+    // message whose request it matches:
     //  - a message that times out stays first in line (m_lateWaiting) so that its late response
     //    is absorbed by it rather than by the next message;
     //  - each frame is checked against the request (device type, action, and ADDR where the
     //    firmware guarantees to echo it), so a response can't be credited to the wrong message;
-    //  - if a frame matches a newer message, the older ones' responses are taken to be lost.
+    //  - if a frame matches a newer message, the older ones for the same target are taken to have
+    //    lost their responses.  Older messages for the other target are still waiting.
 
     // Extract the next complete frame from the shared receive stream.  Bytes that can't start a
-    // frame are discarded.  Returns false if no complete frame is buffered yet.
+    // frame are discarded; 0x00 is discarded silently, because it is padding (CYUSB pads every
+    // transfer to a multiple of 4 bytes), as in protocol v2 (spec section 3).  Returns false if no
+    // complete frame is buffered yet.
     bool CM_Common::ExtractFrame(std::vector<std::uint8_t>& frame, bool& crcOk)
     {
         constexpr std::size_t HeaderLen = 7;   // ID, HDR, CONTEXT, LEN(2), ADDR(2)
@@ -202,6 +535,10 @@ namespace iMS {
 
         while (!m_glblRx.empty()) {
             const std::uint8_t id = m_glblRx.front();
+            if (id == 0x00) {
+                m_glblRx.pop_front();
+                continue;
+            }
             if ((id != static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_SYNTH)) &&
                 (id != static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_CTRLR)) &&
                 (id != static_cast<std::uint8_t>(ReportTypes::INTERRUPT_REPORT_ID_CTRLR)))
@@ -214,6 +551,16 @@ namespace iMS {
 
             if (m_glblRx.size() < HeaderLen) break;
             const std::size_t len = static_cast<std::size_t>(m_glblRx[3]) | (static_cast<std::size_t>(m_glblRx[4]) << 8);
+            // No v1 reply carries more than PAYLOAD_MAX_LENGTH bytes, so a longer LEN means this
+            // byte only looks like a frame ID (such as 0x49 inside the data of a damaged frame).
+            // Waiting for LEN bytes would swallow the frames that follow until the stale-frame
+            // timeout: drop the byte and look for the next frame instead.
+            if (len > IOReport::PAYLOAD_MAX_LENGTH) {
+                if (!dropped) firstDropped = static_cast<int>(id);
+                ++dropped;
+                m_glblRx.pop_front();
+                continue;
+            }
             const std::size_t total = HeaderLen + len + CrcLen;
             if (m_glblRx.size() < total) break;
 
@@ -274,32 +621,43 @@ namespace iMS {
 
     // Outstanding messages in handle (= transmit) order: those waiting for a late response, those
     // sent and awaiting a response, and the first unsent one (its response can arrive before the
-    // sender thread marks it sent).  At most MatchLookahead messages are returned.
+    // sender thread marks it sent).  Up to MatchLookahead messages are returned for each target,
+    // so a controller response is still matched when many synthesiser requests are ahead of it.
     std::vector<std::shared_ptr<Message>> CM_Common::OutstandingMessages()
     {
         std::vector<std::shared_ptr<Message>> outstanding;
-        for (auto& lw : m_lateWaiting) outstanding.push_back(lw.second);
+        std::size_t perTarget[2] = { 0, 0 };
+        auto targetOf = [](const std::shared_ptr<Message>& m) -> std::size_t {
+            return (m->RequestFields().ID == ReportTypes::HOST_REPORT_ID_SYNTH) ? 1 : 0;
+        };
+        auto take = [&](const std::shared_ptr<Message>& m) {
+            std::size_t& n = perTarget[targetOf(m)];
+            if (n < MatchLookahead) { outstanding.push_back(m); n++; }
+        };
+        for (auto& lw : m_lateWaiting) take(lw.second);
 
         // Hold the queue lock so SendMsg can't allocate a handle the cursor then moves past
         // before the message is registered.
         std::unique_lock<std::mutex> txlck{ m_txmutex };
         MessageHandle cursor = m_rxCursor;
         bool advancing = true;
+        std::size_t examined = 0;
         m_msgRegistry.forEachMessageFrom(m_rxCursor, [&](const std::shared_ptr<Message>& m) {
             const Message::Status s = m->getStatus();
             if ((s == Message::Status::SENT) || (s == Message::Status::RX_PARTIAL)) {
                 advancing = false;
-                outstanding.push_back(m);
+                take(m);
             }
             else if (s == Message::Status::UNSENT) {
-                outstanding.push_back(m);
+                take(m);
                 return false;  // everything after this is unsent too
             }
             else if (advancing) {
                 // Complete, or an interrupt: can never be outstanding again
                 cursor = m->getMessageHandle() + 1;
             }
-            return outstanding.size() < MatchLookahead;
+            // Stop once both targets have a full window, or after a bounded search
+            return ((perTarget[0] < MatchLookahead) || (perTarget[1] < MatchLookahead)) && (++examined < MaxMatchSearch);
         });
         m_rxCursor = cursor;
         txlck.unlock();
@@ -308,7 +666,6 @@ namespace iMS {
             [](const std::shared_ptr<Message>& a, const std::shared_ptr<Message>& b) {
                 return a->getMessageHandle() < b->getMessageHandle();
             });
-        if (outstanding.size() > MatchLookahead) outstanding.resize(MatchLookahead);
         return outstanding;
     }
 
@@ -364,8 +721,14 @@ namespace iMS {
             return;
         }
 
-        // Responses arrive in request order, so older outstanding messages won't get one
-        for (std::size_t i = 0; i < idx; i++) MarkResponseLost(outstanding[i]);
+        // Responses arrive in request order for each target, so older outstanding messages for the
+        // same target won't get one.  (A frame with a bad CRC goes to the oldest message, idx 0.)
+        const auto frameTarget = frame[0];
+        for (std::size_t i = 0; i < idx; i++) {
+            const bool synthReq = outstanding[i]->RequestFields().ID == ReportTypes::HOST_REPORT_ID_SYNTH;
+            const bool synthFrame = frameTarget == static_cast<std::uint8_t>(ReportTypes::DEVICE_REPORT_ID_SYNTH);
+            if (synthReq == synthFrame) MarkResponseLost(outstanding[i]);
+        }
 
         const auto& m = outstanding[idx];
         auto late = m_lateWaiting.find(m->getMessageHandle());
@@ -385,8 +748,10 @@ namespace iMS {
     {
         std::vector<std::uint8_t> frame;
         bool crcOk = false;
+        const bool v2 = m_protoV2.load();
         auto drain = [&]() {
-            while (ExtractFrame(frame, crcOk)) RouteFrame(frame, crcOk);
+            if (v2) ProcessRxStreamV2();
+            else while (ExtractFrame(frame, crcOk)) RouteFrame(frame, crcOk);
         };
 
         drain();
@@ -394,6 +759,11 @@ namespace iMS {
         // An incomplete frame that has had no new bytes for longer than the RX timeout is taken to
         // be corrupt.  Drop a byte at a time, recovering any complete frames found further on.
         if (!m_glblRx.empty() && ((HRClock::now() - m_lastRxTime) > rxTimeout)) {
+            if (v2 && std::all_of(m_glblRx.begin(), m_glblRx.end(), [](std::uint8_t b) { return b == ProtocolV2::Delimiter; })) {
+                // Only frame delimiters waiting: nothing is lost
+                m_glblRx.clear();
+                return;
+            }
             BOOST_LOG_SEV(lg::get(), sev::warning) << "Receive stream stalled on an incomplete frame ("
                 << m_glblRx.size() << " bytes); resynchronising";
             while (!m_glblRx.empty()) {
@@ -401,6 +771,231 @@ namespace iMS {
                 drain();
             }
         }
+    }
+
+    void CM_Common::PushRxTransfer(const std::uint8_t* data, std::size_t n)
+    {
+        {
+            std::scoped_lock<std::mutex> lck{ m_rxmutex };
+            m_rxTransfers.emplace_back(data, data + n);
+        }
+        m_rxcond.notify_one();
+    }
+
+    // The transport delivers each device frame in a transfer of its own (CYUSB: one USB transfer per
+    // frame, padded with zeros), and ProcessRxStream has taken every complete frame.  On v1, frames
+    // are delimited only by their LEN field, so bytes left over mean a malformed frame (one whose LEN
+    // promises more data than it carries): without this, it would swallow the start of the next
+    // frame.  Discarding it at the end of its transfer restores the protection the transfer gave.
+    // Not on v2: SOF and the 0x00 delimiters already limit a bad frame to itself, and a read can
+    // legitimately end inside a v2 frame (a transfer of exactly the read's packet multiple).
+    void CM_Common::EndOfTransfer()
+    {
+        if (m_protoV2.load() || m_glblRx.empty()) return;
+        const int first = static_cast<int>(m_glblRx.front());
+        BOOST_LOG_SEV(lg::get(), sev::warning) << "Discarded an incomplete frame at the end of a transfer ("
+            << m_glblRx.size() << " byte(s), first 0x" << std::hex << std::setfill('0') << std::setw(2) << first << ")";
+        PushEvent<int>(MessageEvents::UNEXPECTED_RX_CHAR, first);
+        m_glblRx.clear();
+    }
+
+    // Protocol v2 receive stream (09-26-015-SPEC-001 section 3, draft 0.12): a frame is
+    // 0x00 | SOF | COBS(...) | 0x00.  Between frames 0x00 is ignored (padding, flushes, glitches)
+    // and a frame starts only on SOF; inside a frame every non-zero byte is data, up to the next
+    // 0x00.  So after corruption at most the damaged frame is lost.  v1 interrupt frames (ID 0x49)
+    // may still arrive if interrupts were enabled with a v1 request; between frames, 0x49 is tried
+    // as the start of a v1 frame (which may itself contain 0x00 bytes).
+    void CM_Common::ProcessRxStreamV2()
+    {
+        constexpr std::uint8_t IntrId = static_cast<std::uint8_t>(ReportTypes::INTERRUPT_REPORT_ID_CTRLR);
+        std::size_t dropped = 0;
+        int firstDropped = 0;
+        std::vector<std::uint8_t> v1frame;
+        bool crcOk = false;
+
+        auto drop = [&](std::size_t n) {
+            if (!dropped && n) firstDropped = static_cast<int>(m_glblRx.front());
+            dropped += n;
+            m_glblRx.erase(m_glblRx.begin(), m_glblRx.begin() + n);
+        };
+
+        while (!m_glblRx.empty()) {
+            if (m_v2Skipping) {
+                // The rest of an oversized frame: discard up to its closing delimiter
+                const auto close = std::find(m_glblRx.begin(), m_glblRx.end(), ProtocolV2::Delimiter);
+                const bool found = (close != m_glblRx.end());
+                m_glblRx.erase(m_glblRx.begin(), close);
+                if (!found) break;
+                m_v2Skipping = false;
+                continue;
+            }
+
+            const std::uint8_t b = m_glblRx.front();
+
+            if (b == ProtocolV2::Delimiter) {
+                m_glblRx.pop_front();   // between frames: ignored
+                continue;
+            }
+
+            if (b == IntrId) {
+                // ExtractFrame would discard a 0x49 whose LEN is impossible and then go on searching,
+                // dropping the delimiters and SOF of the v2 frames that follow: discard it here
+                if (m_glblRx.size() < 7) break;   // v1 header incomplete: wait for more bytes
+                const std::size_t len = static_cast<std::size_t>(m_glblRx[3]) | (static_cast<std::size_t>(m_glblRx[4]) << 8);
+                if (len > IOReport::PAYLOAD_MAX_LENGTH) {
+                    drop(1);
+                    continue;
+                }
+                if (!ExtractFrame(v1frame, crcOk)) break;   // incomplete: wait for more bytes
+                if (crcOk) {
+                    RouteFrame(v1frame, true);
+                }
+                else {
+                    // Not a v1 frame after all: put back all but its first byte and carry on
+                    m_glblRx.insert(m_glblRx.begin(), v1frame.begin() + 1, v1frame.end());
+                    if (!dropped) firstDropped = IntrId;
+                    ++dropped;
+                }
+                continue;
+            }
+
+            if (b != ProtocolV2::Sof) {
+                drop(1);   // between frames: not the start of anything
+                continue;
+            }
+
+            auto close = std::find(m_glblRx.begin() + 1, m_glblRx.end(), ProtocolV2::Delimiter);
+            if (close == m_glblRx.end()) {
+                if ((m_glblRx.size() - 1) > m_v2MaxEncoded) {
+                    BOOST_LOG_SEV(lg::get(), sev::warning) << "v2 frame exceeds " << m_v2MaxEncoded
+                        << " encoded bytes without a delimiter; discarding up to the next delimiter";
+                    drop(m_glblRx.size());
+                    m_v2Skipping = true;
+                    continue;
+                }
+                break;  // incomplete: wait for more bytes
+            }
+
+            const std::size_t chunkEnd = static_cast<std::size_t>(close - m_glblRx.begin());
+            if (chunkEnd == 1) {
+                BOOST_LOG_SEV(lg::get(), sev::warning) << "Stray v2 start of frame (0x"
+                    << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(ProtocolV2::Sof)
+                    << " followed by a delimiter) discarded";
+                drop(1);
+                continue;
+            }
+            const std::vector<std::uint8_t> enc(m_glblRx.begin() + 1, close);
+            m_glblRx.erase(m_glblRx.begin(), m_glblRx.begin() + chunkEnd + 1);
+
+            ProtocolV2::Header hdr;
+            std::vector<std::uint8_t> payload;
+            const auto result = ProtocolV2::DecodeFrame(enc.data(), enc.size(), hdr, payload);
+            if (result == ProtocolV2::DecodeResult::OK) {
+                std::vector<std::uint8_t> wire;
+                wire.reserve(enc.size() + 3);
+                wire.push_back(ProtocolV2::Delimiter);
+                wire.push_back(ProtocolV2::Sof);
+                wire.insert(wire.end(), enc.begin(), enc.end());
+                wire.push_back(ProtocolV2::Delimiter);
+                RouteFrameV2(hdr, payload, wire);
+                continue;
+            }
+
+            std::ostringstream ss;
+            ss << "v2 frame discarded (" << ProtocolV2::DecodeResultName(result) << ")";
+            if (result == ProtocolV2::DecodeResult::BAD_LEN) ss << ": " << ProtocolV2::Describe(hdr, payload);
+            BOOST_LOG_SEV(lg::get(), sev::warning) << ss.str() << "; wire: " << FrameHex(enc);
+        }
+
+        if (dropped) {
+            PushEvent<int>(MessageEvents::UNEXPECTED_RX_CHAR, firstDropped);
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Discarded " << dropped << " byte(s) between v2 frames (first 0x"
+                << std::hex << std::setfill('0') << std::setw(2) << firstDropped << ")";
+        }
+    }
+
+    // Route a decoded v2 frame.  A response is matched by SEQ alone; the echoed CMD and target are
+    // checked for consistency.  The frame is handed to the message as an equivalent v1 frame so
+    // that DeviceReport and its callers are unchanged.
+    void CM_Common::RouteFrameV2(const ProtocolV2::Header& hdr, const std::vector<std::uint8_t>& payload,
+        const std::vector<std::uint8_t>& wire)
+    {
+        using namespace ProtocolV2;
+        const std::string desc = Describe(hdr, payload);
+
+        if (hdr.kind() == Kind::INTERRUPT) {
+            BOOST_LOG_SEV(lg::get(), sev::trace) << "D->H v2: " << desc;
+            BOOST_LOG_SEV(lg::get(), sev::trace) << "D->H v2 wire: " << Hex(wire);
+            if ((m_lastIntrSeq >= 0) && (hdr.seq != ((m_lastIntrSeq + 1) & 0xFFFF))) {
+                BOOST_LOG_SEV(lg::get(), sev::warning) << "Interrupt SEQ " << hdr.seq << " follows " << m_lastIntrSeq
+                    << ": " << ((hdr.seq - m_lastIntrSeq - 1) & 0xFFFF) << " interrupt(s) lost";
+            }
+            m_lastIntrSeq = hdr.seq;
+            RouteFrame(ToV1DeviceFrame(hdr, payload), true);
+            return;
+        }
+
+        if (hdr.kind() != Kind::RESPONSE) {
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "v2 frame of unexpected kind discarded: " << desc;
+            return;
+        }
+
+        auto m = FindSeq(hdr.seq);
+        if (!m) {
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "v2 response with unknown SEQ discarded: " << desc;
+            return;
+        }
+
+        auto late = m_lateWaiting.find(m->getMessageHandle());
+        if (late != m_lateWaiting.end()) {
+            m_lateWaiting.erase(late);
+            ReleaseSeq(hdr.seq);
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg Late Response (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): discarded, " << m->TimeElapsed().count() << "ms after send: " << desc;
+            return;
+        }
+
+        if (m->isComplete()) {
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): response to a completed message discarded: " << desc;
+            return;
+        }
+
+        // Bytes 0-3 are fixed in every protocol version, so SEQ is trustworthy even if PVER isn't;
+        // the rest of the header is only checked for v2
+        if (hdr.pver == Version) {
+            const ReportFields& rf = m->RequestFields();
+            if ((hdr.cmd != CommandFromV1(rf)) || (hdr.target() != TargetFromV1(rf))) {
+                BOOST_LOG_SEV(lg::get(), sev::error) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                    << "): response CMD 0x" << std::hex << static_cast<int>(hdr.cmd) << " target " << static_cast<int>(hdr.target())
+                    << " does not match the request (CMD 0x" << static_cast<int>(CommandFromV1(rf)) << std::dec << "); discarded: " << desc;
+                return;
+            }
+        }
+        else {
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): response in protocol version " << static_cast<int>(hdr.pver);
+        }
+
+        if ((hdr.pver == Version) && (hdr.status == static_cast<std::uint8_t>(Status::BUSY))) {
+            if (ScheduleBusyRetry(m, hdr.seq)) {
+                BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                    << "): BUSY, will resend: " << desc;
+                return;
+            }
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): still BUSY " << ProtocolV2::BusyRetryLimit.count() << " ms after the first BUSY; giving up";
+        }
+
+        if (hdr.status != static_cast<std::uint8_t>(Status::OK)) {
+            BOOST_LOG_SEV(lg::get(), sev::warning) << "Msg (" << m->getMessageHandle() << ", SEQ " << hdr.seq
+                << "): device status " << StatusName(hdr.status);
+        }
+
+        ReleaseSeq(hdr.seq);
+        m->setRxTrace(desc, wire);
+        m->AddBuffer(ToV1DeviceFrame(hdr, payload));
+        HandleMessage(m);
     }
 
     void CM_Common::HandleResponseDone(std::shared_ptr<Message> m)
@@ -475,7 +1070,7 @@ namespace iMS {
             if (m->getStatus() == Message::Status::SENT ||
                 m->getStatus() == Message::Status::RX_PARTIAL)
             {
-                if (m->TimeElapsed() > rxTimeout)
+                if (m->TimeElapsed() > ResponseTimeout(*m))
                 {
                     m->setStatus(Message::Status::TIMEOUT_ON_RXCV);
                     LogNotifyEvent(sev::warning, m, "Msg RX Timeout",
@@ -499,12 +1094,16 @@ namespace iMS {
         // Stop waiting for late responses that haven't arrived
         for (auto it = m_lateWaiting.begin(); it != m_lateWaiting.end();)
         {
-            if (it->second->TimeElapsed() > (rxTimeout + lateResponseTimeout)) {
+            if (it->second->TimeElapsed() > (ResponseTimeout(*it->second) + lateResponseTimeout)) {
                 BOOST_LOG_SEV(lg::get(), sev::debug) << "Msg (" << it->first << "): stopped waiting for late response";
                 it = m_lateWaiting.erase(it);
             }
             else ++it;
         }
+
+        // Protocol v2: free the sequence numbers of messages that can no longer get a response
+        ReleaseCompletedSeqs();
+        ServiceBusyRetries();
     }
 
     // Parse the bytes committed to a message: a frame routed from the receive stream, or a buffer
@@ -561,6 +1160,7 @@ namespace iMS {
 	{
 		// Fresh receive state for each connection
 		m_glblRx.clear();
+		m_v2Skipping = false;
 		m_lateWaiting.clear();
 		m_rxCursor = 0;
 		m_lastRxTime = HRClock::now();
@@ -568,28 +1168,37 @@ namespace iMS {
 		while (DeviceIsOpen)
 		{
 
-			// Grab any outstanding characters from the queue
+			// Grab any outstanding characters and transfers from the queues
             std::deque<char> localCopy;
+            std::deque<std::vector<std::uint8_t>> transfers;
             {
                 std::unique_lock<std::mutex> lck{ m_rxmutex };
 
                 m_rxcond.wait_for(lck, std::chrono::milliseconds(10), [&] {
-                    return (!m_rxCharQueue.empty() || !DeviceIsOpen);
+                    return (!m_rxCharQueue.empty() || !m_rxTransfers.empty() || !DeviceIsOpen);
                 });
                 if (!m_rxCharQueue.empty()) {
                     std::swap(localCopy, m_rxCharQueue);
+                }
+                if (!m_rxTransfers.empty()) {
+                    std::swap(transfers, m_rxTransfers);
                 }
                 if (!DeviceIsOpen) break;
             }
 
 			// Do some message management
-            if (!localCopy.empty()) m_lastRxTime = HRClock::now();
+            if (!localCopy.empty() || !transfers.empty()) m_lastRxTime = HRClock::now();
             m_glblRx.insert(m_glblRx.end(),
                std::make_move_iterator(localCopy.begin()),
                std::make_move_iterator(localCopy.end()));
 
             // Split the shared receive stream into frames and route each to its message
             ProcessRxStream();
+            for (const auto& t : transfers) {
+                m_glblRx.insert(m_glblRx.end(), t.begin(), t.end());
+                ProcessRxStream();
+                EndOfTransfer();
+            }
 
             // Parse data delivered directly to messages (USB transfers, interrupts received on
             // a separate channel)
@@ -601,6 +1210,11 @@ namespace iMS {
 
             TriggerPendingEvents();
 		}
+
+		// The connection has closed: the next one starts on v1 until negotiated.  Done here rather
+		// than when the next connection's thread starts, because a connection type may send
+		// requests as soon as it is open, before this thread runs.
+		ResetProtocolState();
 	}
 
 	const DeviceReport CM_Common::Response(const MessageHandle h) const

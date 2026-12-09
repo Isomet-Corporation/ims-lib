@@ -1000,20 +1000,24 @@ namespace iMS
 
 					iorpt = new HostReport(HostReport::Actions::CTRLR_IMAGE, HostReport::Dir::WRITE, img_addr);
 					iorpt->Payload<std::vector<std::uint8_t>>(img_data);
-					MessageHandle h = conn->SendMsg(*iorpt);
+					{
+						// Send and add the handle to the download list under the list's lock, so
+						// the response can't be processed (and discarded) before it is listed
+						std::unique_lock<std::mutex> dllck{ dl_list_mutex };
+						MessageHandle h = conn->SendMsg(*iorpt);
+						dl_list.push_back(h);
+					}
 					delete iorpt;
-
-					// Add message handle to download list so we can check the responses
-					std::unique_lock<std::mutex> dllck{ dl_list_mutex };
-					dl_list.push_back(h);
-					dllck.unlock();
 
 					img_data.clear();
 				}
 
 				std::unique_lock<std::mutex> dllck{ dl_list_mutex };
-				if (!dl_list.empty()) dl_final = dl_list.back();
+				// Every response may already have arrived, leaving nothing to mark as final
+				const bool allConfirmed = dl_list.empty();
+				if (!allConfirmed) dl_final = dl_list.back();
 				dllck.unlock();
+				if (allConfirmed) m_Event->Trigger<int>((void *)this, ImageDownloadEvents::DOWNLOAD_FINISHED, 0);
 
 				// Program Image Length into NumPts register
 				iorpt = new HostReport(HostReport::Actions::CTRLR_REG, HostReport::Dir::WRITE, CTRLR_REG_NumPts);
@@ -1258,9 +1262,13 @@ namespace iMS
 
 		while (true) {
     		std::unique_lock<std::mutex> lck{ mtx };
-            cond.wait(lck);
+            // Check the lists, not just the notification: a response queued while this thread
+            // was busy notifies no one
+            cond.wait(lck, [this, &running]() {
+                return !running || !rxok_list.empty() || !rxerr_list.empty();
+            });
 
-            // Allow thread to terminate 
+            // Allow thread to terminate
 			if (!running) break;
 
 			while (!rxok_list.empty())

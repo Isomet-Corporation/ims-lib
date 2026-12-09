@@ -4,6 +4,9 @@
 #include "CM_TEST.h"
 #include "DeviceReport.h"
 #include "HostReport.h"
+#include "IMSSystem.h"
+
+#include <sstream>
 
 using namespace iMS;
 
@@ -60,4 +63,39 @@ TEST(DeviceReport, FlagsCorruptedCrc)
 
 	EXPECT_TRUE(d.Done());
 	EXPECT_TRUE(d.RxCRC());
+}
+
+// The version of a device that didn't answer (no version words) prints without a date, and an
+// out-of-range build date (month 0) is left out rather than aborting the program in strftime
+TEST(FWVersion, PrintsWithoutVersionData)
+{
+	std::ostringstream none, badMonth, good;
+	none << FWVersion(std::vector<std::uint16_t>{});
+	EXPECT_EQ(none.str(), "-1.-1.-1");
+	none.str("");
+	none << FWVersion();
+	EXPECT_EQ(none.str(), "-1.0.0");
+
+	// data[2]: year (7 bits from 2000) | month (4 bits, 1-12) | day (5 bits); data[3]: hour | minute
+	badMonth << FWVersion(std::vector<std::uint16_t>{ 0x0205, 115, static_cast<std::uint16_t>((26 << 9) | (0 << 5) | 3), 0x0A1E });
+	EXPECT_EQ(badMonth.str(), "2.5.115");
+
+	good << FWVersion(std::vector<std::uint16_t>{ 0x0205, 115, static_cast<std::uint16_t>((26 << 9) | (12 << 5) | 3), 0x0A1E });
+	EXPECT_EQ(good.str().rfind("2.5.115  ", 0), 0u) << good.str();
+	EXPECT_NE(good.str().find("2026"), std::string::npos) << good.str();
+}
+
+// A sender marks its request sent once it has gone; by then the reply may already have been
+// processed, and its status must not be overwritten
+TEST(Message, MarkSentOnlyFromUnsent)
+{
+	Message fresh{ HostReport(HostReport::Actions::CTRLR_REG, HostReport::Dir::READ, 0) };
+	EXPECT_TRUE(fresh.markSent());
+	EXPECT_EQ(fresh.getStatus(), Message::Status::SENT);
+	EXPECT_FALSE(fresh.markSent());
+
+	Message answered{ HostReport(HostReport::Actions::CTRLR_REG, HostReport::Dir::READ, 0) };
+	answered.setStatus(Message::Status::RX_OK);
+	EXPECT_FALSE(answered.markSent());
+	EXPECT_EQ(answered.getStatus(), Message::Status::RX_OK);
 }

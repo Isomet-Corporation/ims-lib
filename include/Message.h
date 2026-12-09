@@ -50,6 +50,10 @@ namespace iMS
 		enum class Status { UNSENT, SENT, SEND_ERROR, TIMEOUT_ON_SEND, RX_PARTIAL, INTERRUPT, RX_OK, CANCELLED, TIMEOUT_ON_RXCV, RX_ERROR_VALID, RX_ERROR_INVALID, PROCESSED_INTERRUPT };
 
 		void setStatus(const Status s);
+		// UNSENT -> SENT, atomically.  For a sender thread once a request has gone: the reply may
+		//	already have been processed by then, and its status must not be overwritten.  Returns
+		//	false (and changes nothing) if the status was no longer UNSENT.
+		bool markSent();
 		Status getStatus() const;
 		std::string getStatusText() const;
 		MessageHandle getMessageHandle() const;
@@ -60,8 +64,23 @@ namespace iMS
         bool waitForCompletion(std::chrono::milliseconds timeout);
         void waitForCompletion();
 
-		// Mirror Host & Device Report methods
+		// Mirror Host & Device Report methods.  SerialStream() returns the bytes to transmit: the
+		// wire frame set by SetWireStream() if any (protocol v2), otherwise the v1 serialised report.
 		const std::vector<std::uint8_t>& SerialStream();
+		void SetWireStream(std::vector<std::uint8_t> wire);
+
+		// Protocol v2 sequence number, or -1 for a v1 message
+		void setSeq(int seq);
+		int getSeq() const;
+
+		// Protocol v2: decoded description and raw wire bytes of the response as received, for
+		//	trace logging (set and read by the connection's receive thread)
+		void setRxTrace(std::string desc, std::vector<std::uint8_t> wire);
+		const std::string& getRxTrace() const;
+		const std::vector<std::uint8_t>& getRxWire() const;
+
+		// The request payload (as given by the caller, not truncated)
+		std::vector<std::uint8_t> RequestPayload() const;
 		void Parse(const std::uint8_t rxchar);
 		char Parse();
 		void ResetParser();
@@ -94,6 +113,10 @@ namespace iMS
 		std::chrono::time_point<std::chrono::high_resolution_clock> m_tm_sent;
 		std::chrono::time_point<std::chrono::high_resolution_clock> m_tm_recd;
 		std::deque<std::uint8_t> unparsed_buf;
+		std::vector<std::uint8_t> m_wire;
+		std::atomic<int> m_seq{ -1 };
+		std::string m_rxTrace;
+		std::vector<std::uint8_t> m_rxWire;
 
         // Synchronisation
         mutable std::shared_mutex m_waitMutex;

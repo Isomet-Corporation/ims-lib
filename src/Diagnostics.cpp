@@ -84,6 +84,7 @@ namespace iMS
 		DiagnosticsEventTrigger m_Event;
 
 		bool ADCActive;
+		bool adcRequested{ false };    // guarded by m_adcmutex
 		void ADCWorker();
 		std::thread ADCThread;
 		mutable std::mutex m_adcmutex;
@@ -143,7 +144,10 @@ namespace iMS
 		while (ADCActive)
 		{
 			std::unique_lock<std::mutex> lck{ m_adcmutex };
-			m_adccond.wait(lck);
+			// Wait for a request, not just a notification, which is lost if it comes while
+			// this thread isn't waiting
+			m_adccond.wait(lck, [this]() { return adcRequested || !ADCActive; });
+			adcRequested = false;
 			if (!ADCActive) {
 				lck.unlock();
 				break;
@@ -272,7 +276,10 @@ namespace iMS
 
 	Diagnostics::~Diagnostics() {
 		// Stop thread
-		p_Impl->ADCActive = false;
+		{
+			std::lock_guard<std::mutex> lck{ p_Impl->m_adcmutex };
+			p_Impl->ADCActive = false;
+		}
 		p_Impl->m_adccond.notify_one();
 		p_Impl->ADCThread.join();
 		
@@ -327,6 +334,8 @@ namespace iMS
                                 }
                                 case (static_cast<int>(HostReport::Actions::SYNTH_REG)) : {
                                     std::vector<std::uint16_t> data = Resp.Payload< std::vector<std::uint16_t> >();
+                                    // An error reply (e.g. no synthesiser behind the controller) has no data
+                                    if (data.size() < 2) break;
                                     double hours = (double)(((std::uint32_t)data[1] << 16) + data[0]) / 10.0;
                                     switch (Resp.Fields().addr)
                                     {
@@ -463,6 +472,7 @@ namespace iMS
                 iorpt = new HostReport(HostReport::Actions::ASYNC_CONTROL, HostReport::Dir::WRITE, data);
                 iorpt->Payload<std::uint16_t>(data);
                 h = conn->SendMsg(*iorpt);
+                if (NullMessage != h) p_Impl->adcRequested = true;
 
                 lck.unlock();
             }

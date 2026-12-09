@@ -64,6 +64,7 @@ namespace iMS
 		AuxiliaryEventTrigger m_Event;
 
 		bool ADCActive;
+		bool adcRequested{ false };    // guarded by m_adcmutex
 		void ADCWorker();
 		std::thread ADCThread;
 		mutable std::mutex m_adcmutex;
@@ -94,7 +95,10 @@ namespace iMS
 		while (ADCActive)
 		{
 			std::unique_lock<std::mutex> lck{ m_adcmutex };
-			m_adccond.wait(lck);
+			// Wait for a request, not just a notification, which is lost if it comes while
+			// this thread isn't waiting
+			m_adccond.wait(lck, [this]() { return adcRequested || !ADCActive; });
+			adcRequested = false;
 			if (!ADCActive) {
 				lck.unlock();
 				break;
@@ -149,7 +153,7 @@ namespace iMS
 				double value = ((double)((*iter) & 0xFFF) * 100.0 / 4095.0);
 				switch (channel++) {
 				case EXTADC_ch1: m_measurements[EXT_ANLG_INPUT::A] = value; break;
-				case EXTADC_ch2: m_measurements[EXT_ANLG_INPUT::A] = value; break;
+				case EXTADC_ch2: m_measurements[EXT_ANLG_INPUT::B] = value; break;
 				}
 			}
 
@@ -170,7 +174,10 @@ namespace iMS
 	Auxiliary::~Auxiliary() 
 	{ 
 		// Stop thread
-		p_Impl->ADCActive = false;
+		{
+			std::lock_guard<std::mutex> lck{ p_Impl->m_adcmutex };
+			p_Impl->ADCActive = false;
+		}
 		p_Impl->m_adccond.notify_one();
 		p_Impl->ADCThread.join();
 
@@ -194,7 +201,13 @@ namespace iMS
                 return false;
             }
             else {
-                p_Impl->m_adccond.notify_one();
+                // If the worker is busy, it is already reading an update
+                std::unique_lock<std::mutex> lck{ p_Impl->m_adcmutex, std::try_to_lock };
+                if (lck.owns_lock()) {
+                    p_Impl->adcRequested = true;
+                    lck.unlock();
+                    p_Impl->m_adccond.notify_one();
+                }
             }
             delete iorpt;
             return true;

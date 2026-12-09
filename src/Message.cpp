@@ -84,6 +84,16 @@ namespace iMS
 			s != Message::Status::INTERRUPT;
 	}
 
+	bool Message::markSent()
+	{
+		if (m_status.load(std::memory_order_acquire) != Status::UNSENT) return false;
+		// The send time first: once the status reads SENT, the parser thread times the message
+		//	from it.  (If the reply wins the race below, setStatus has just set it too.)
+		markSendTime();
+		Status expected = Status::UNSENT;
+		return m_status.compare_exchange_strong(expected, Status::SENT, std::memory_order_acq_rel);
+	}
+
 	void Message::setStatus(const Message::Status s)
 	{
         if ((m_status.load(std::memory_order_acquire) == Status::UNSENT) && (s > Status::UNSENT)) {
@@ -154,7 +164,45 @@ namespace iMS
 
 	const std::vector<std::uint8_t>& Message::SerialStream()
 	{
+		if (!m_wire.empty()) return m_wire;
 		return m_rpt.SerialStream();
+	}
+
+	// Must be called before the message is queued for transmission
+	void Message::SetWireStream(std::vector<std::uint8_t> wire)
+	{
+		m_wire = std::move(wire);
+	}
+
+	void Message::setSeq(int seq)
+	{
+		m_seq.store(seq);
+	}
+
+	int Message::getSeq() const
+	{
+		return m_seq.load();
+	}
+
+	void Message::setRxTrace(std::string desc, std::vector<std::uint8_t> wire)
+	{
+		m_rxTrace = std::move(desc);
+		m_rxWire = std::move(wire);
+	}
+
+	const std::string& Message::getRxTrace() const
+	{
+		return m_rxTrace;
+	}
+
+	const std::vector<std::uint8_t>& Message::getRxWire() const
+	{
+		return m_rxWire;
+	}
+
+	std::vector<std::uint8_t> Message::RequestPayload() const
+	{
+		return m_rpt.Payload<std::vector<std::uint8_t>>();
 	}
 
 	void Message::Parse(const std::uint8_t rxchar)
@@ -167,6 +215,9 @@ namespace iMS
 
 	char Message::Parse()
 	{
+		// Under m_parseMutex, like Response(): an application thread can copy the response
+		// while the parser thread is filling it in, and the copy could see a half-built payload
+		std::unique_lock<std::mutex> lock(m_parseMutex);
 		char c = ' ';
 		while (!unparsed_buf.empty())
 		{
@@ -179,6 +230,7 @@ namespace iMS
 
 	void Message::ResetParser()
 	{
+		std::unique_lock<std::mutex> lock(m_parseMutex);
 		m_resp.ResetParser();
 	}
 

@@ -136,6 +136,8 @@ namespace iMS {
 #else
 				port = names[i];
 #endif
+				// The registry can return the name padded with NULs or spaces ("COM7  ")
+				port.erase(port.find_last_not_of(std::string(" \t\0", 3)) + 1);
 				if (!this->PortMask.empty())
 				{
 					// User supplied a mask list. Check if this interface is included
@@ -299,6 +301,10 @@ namespace iMS {
 
 			if (pImpl->fp == INVALID_HANDLE_VALUE) return; //Not present on this port
 
+			// Ask for buffers well above the driver default, so the replies to a burst of
+			// pipelined requests fit even if the receiver thread is briefly delayed
+			SetupComm(pImpl->fp, 65536, 65536);
+
 			COMMTIMEOUTS ctmoNew = { 0 };
 
 			GetCommTimeouts(pImpl->fp, &ctmoNew);
@@ -369,7 +375,7 @@ namespace iMS {
 
 			// Clear Message Lists
 			m_msgRegistry.clear();
-			while (!m_queue.empty()) m_queue.pop();
+			while (!m_queue.empty()) m_queue.pop_front();
 
             {
                 std::lock_guard<std::mutex> lock(m_rxmutex);
@@ -488,8 +494,11 @@ namespace iMS {
                 if (!DeviceIsOpen) break;
 
                 m = m_queue.front();
-                m_queue.pop();  // delete from queue
+                m_queue.pop_front();  // delete from queue
             }
+
+            // Protocol v2: wait for room in the device's in-flight windows
+            if (!AwaitSendWindow(m)) continue;
 
             // Get HostReport bytes and send to device
             DWORD totalBytesWritten = 0;
@@ -512,12 +521,9 @@ namespace iMS {
                     break;
                 }
 
-                // Timeout allows thread to cancel message
-                std::unique_lock<std::timed_mutex> wrlck(pImpl->m_rdwrmutex, std::chrono::milliseconds(10));
-                if (!wrlck.owns_lock()) {
-                    continue;
-                }
-
+                // No lock against the receiver: the port is opened for overlapped I/O, so a write
+                // can proceed while a read is pending (the lock made the receiver wait for each
+                // write during a burst of requests)
                 DWORD bytesWritten = 0;
                 if (!WriteFile(pImpl->fp, &b[totalBytesWritten], (DWORD)(b.size() - totalBytesWritten), &bytesWritten, &osWrite)) {
                     if (GetLastError() == ERROR_IO_PENDING) {
@@ -558,9 +564,7 @@ namespace iMS {
             } 
             CloseHandle(osWrite.hEvent);
 
-            if (m->getStatus() == Message::Status::UNSENT) {
-                m->setStatus(Message::Status::SENT);
-            } else if (m->getStatus() == Message::Status::SEND_ERROR) {
+            if (!m->markSent() && (m->getStatus() == Message::Status::SEND_ERROR)) {
                 mMsgEvent.Trigger<int>(this, MessageEvents::SEND_ERROR, m->getMessageHandle());
             }
 		}
@@ -617,19 +621,16 @@ namespace iMS {
             // MODE B: Direct overlapped ReadFile
             //----------------------------------------------------
             {
-                // Timeout allows thread to terminate
-                std::unique_lock<std::timed_mutex> rdlck(pImpl->m_rdwrmutex, std::chrono::milliseconds(10));
-                if (!rdlck.owns_lock()) continue;
-
                 BOOL ok = ReadFile(pImpl->fp, chRead, sizeof(chRead), &bytesRead, &osReader);
                 if (!ok) {
                     if (GetLastError() == ERROR_IO_PENDING) {
-                        // Wait for read completion
-                        rdlck.unlock();  // Allow MessageSender to write while we wait
+                        // Wait for read completion, or shutdown
                         DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-                        rdlck.lock();
-            
-                        if (waitResult != WAIT_OBJECT_0) continue;
+                        if (waitResult != WAIT_OBJECT_0) {
+                            CancelIoEx(pImpl->fp, &osReader);
+                            GetOverlappedResult(pImpl->fp, &osReader, &bytesRead, TRUE);
+                            continue;
+                        }
 
                         if (!GetOverlappedResult(pImpl->fp, &osReader, &bytesRead, FALSE)) continue;
                     } else {
