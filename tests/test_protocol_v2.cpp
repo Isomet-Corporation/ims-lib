@@ -707,6 +707,17 @@ TEST_F(ProtocolV2Link, FrameWithoutSofOrStraySofDiscarded)
 	EXPECT_EQ(Value(a), 0x46);
 }
 
+// 0x49 between frames that can't start a v1 interrupt frame (its LEN is longer than any v1 frame)
+// is discarded on its own: the delimiter and SOF of the next v2 frame aren't swallowed with it
+TEST_F(ProtocolV2Link, V1IdWithImpossibleLengthBetweenFramesDiscarded)
+{
+	auto a = conn.SendMsg(CtrlrRegRead(0x48));
+	conn.InjectRx(Bytes{ 0x49, 0x01, 0x02, 0x00, 0x02, 0x03, 0x04 } + ReplyTo(SentHeader(0), Status::OK, Value16(0x48)));
+	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(a), 0x48);
+	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1, 150ms));
+}
+
 // A frame whose LEN disagrees with its payload is discarded even though its CRC is good
 TEST_F(ProtocolV2Link, FrameWithWrongLengthDiscarded)
 {

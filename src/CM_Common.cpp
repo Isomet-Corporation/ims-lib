@@ -838,6 +838,14 @@ namespace iMS {
             }
 
             if (b == IntrId) {
+                // ExtractFrame would discard a 0x49 whose LEN is impossible and then go on searching,
+                // dropping the delimiters and SOF of the v2 frames that follow: discard it here
+                if (m_glblRx.size() < 7) break;   // v1 header incomplete: wait for more bytes
+                const std::size_t len = static_cast<std::size_t>(m_glblRx[3]) | (static_cast<std::size_t>(m_glblRx[4]) << 8);
+                if (len > IOReport::PAYLOAD_MAX_LENGTH) {
+                    drop(1);
+                    continue;
+                }
                 if (!ExtractFrame(v1frame, crcOk)) break;   // incomplete: wait for more bytes
                 if (crcOk) {
                     RouteFrame(v1frame, true);
