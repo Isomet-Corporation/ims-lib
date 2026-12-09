@@ -282,8 +282,10 @@ namespace iMS {
         std::atomic<bool> m_protoV2{ false };
         // Written before m_protoV2 is set, read only while it is set
         ProtocolV2::ProtocolInfo m_protoInfo;
-        // Largest COBS-encoded frame accepted from the device (bytes between delimiters)
+        // Largest COBS-encoded frame accepted from the device (bytes between SOF and delimiter)
         std::size_t m_v2MaxEncoded{ 0 };
+        // Parser thread: discarding the rest of an oversized v2 frame, up to its closing delimiter
+        bool m_v2Skipping{ false };
         // MAX_INFLIGHT and RELAY_MAX_INFLIGHT advertised by the device (sender thread reads them)
         std::atomic<int> m_v2Window{ 0 };
         std::atomic<int> m_v2RelayWindow{ 0 };

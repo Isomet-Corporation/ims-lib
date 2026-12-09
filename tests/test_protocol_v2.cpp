@@ -47,7 +47,7 @@ namespace {
 	{
 		const std::uint32_t crc = Crc32c(raw.data(), raw.size());
 		for (int i = 0; i < 4; i++) raw.push_back(static_cast<std::uint8_t>(crc >> (8 * i)));
-		Bytes wire{ Delimiter };
+		Bytes wire{ Delimiter, Sof };
 		const Bytes enc = CobsEncode(raw);
 		wire.insert(wire.end(), enc.begin(), enc.end());
 		wire.push_back(Delimiter);
@@ -95,7 +95,7 @@ TEST(ProtocolV2Codec, Crc32cCheckValue)
 TEST(ProtocolV2Codec, SpecVectorRequest)
 {
 	HostReport r(HostReport::Actions::CTRLR_REG, HostReport::Dir::READ, 0);
-	const Bytes expected{ 0x00, 0x02, 0x02, 0x02, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
+	const Bytes expected{ 0x00, 0xA5, 0x02, 0x02, 0x02, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
 		0x02, 0x05, 0x48, 0xF5, 0x81, 0x82, 0x00 };
 	const Bytes wire = EncodeRequest(r.Fields(), {}, 1);
 	EXPECT_EQ(wire, expected) << Hex(wire);
@@ -113,7 +113,7 @@ TEST(ProtocolV2Codec, SpecVectorRequest)
 // Section 12.2: the OK response carrying 0x1234
 TEST(ProtocolV2Codec, SpecVectorResponse)
 {
-	const Bytes wire{ 0x00, 0x04, 0x02, 0x01, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x01,
+	const Bytes wire{ 0x00, 0xA5, 0x04, 0x02, 0x01, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x01,
 		0x01, 0x07, 0x34, 0x12, 0x5C, 0x10, 0x53, 0x91, 0x00 };
 	Header h;
 	Bytes p;
@@ -155,7 +155,7 @@ TEST(ProtocolV2Codec, MaxEncodedLenCoversLargestFrame)
 	for (std::size_t payload : { 0u, 64u, 238u, 1024u, 4096u }) {
 		Header h;
 		const Bytes wire = BuildFrame(h, Bytes(payload, 0x5A));
-		EXPECT_LE(wire.size() - 2, MaxEncodedLen(payload)) << "payload " << payload;
+		EXPECT_LE(wire.size() - 3, MaxEncodedLen(payload)) << "payload " << payload;
 	}
 }
 
@@ -170,9 +170,14 @@ TEST(ProtocolV2Codec, DecodeErrors)
 	Bytes p;
 
 	Bytes bad = w;
-	bad[6] ^= 0x10;
-	EXPECT_EQ(DecodeFrame(bad.data() + 1, bad.size() - 2, h, p), DecodeResult::BAD_CRC);
-	EXPECT_EQ(DecodeFrame(w.data() + 1, 6, h, p), DecodeResult::TOO_SHORT);
+	bad[7] ^= 0x10;   // encoded byte 5, after the delimiter and SOF
+	EXPECT_EQ(DecodeFrame(bad.data() + 2, bad.size() - 3, h, p), DecodeResult::BAD_CRC);
+	EXPECT_EQ(DecodeFrame(w.data() + 2, 6, h, p), DecodeResult::TOO_SHORT);
+
+	// Draft 0.11 framing, without SOF, is not a frame
+	Bytes noSof = w;
+	noSof.erase(noSof.begin() + 1);
+	EXPECT_EQ(DecodeWireFrame(noSof, h, p), DecodeResult::BAD_COBS);
 
 	const Bytes cobsBad{ 0x09, 0x01, 0x02 };
 	EXPECT_EQ(DecodeFrame(cobsBad.data(), cobsBad.size(), h, p), DecodeResult::BAD_COBS);
@@ -613,14 +618,23 @@ TEST_F(ProtocolV2Link, FrameArrivingOneByteAtATime)
 }
 
 // A run of bytes longer than any valid frame, with no delimiter, is thrown away without waiting
-// for the stall timeout, and the next frame is received
+// for the stall timeout, up to the next delimiter, and the next frame is received.  A frame
+// embedded in the discarded run isn't recognised (its SOF is data in the oversized frame).
 TEST_F(ProtocolV2Link, OversizedFrameDiscarded)
 {
-	conn.InjectRx(Bytes{ Delimiter } + Bytes(MaxEncodedLen(1024) + 100, 0x55));
+	conn.InjectRx(Bytes{ Delimiter, Sof } + Bytes(MaxEncodedLen(1024) + 100, 0x55));
 	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1, 150ms));
 
 	auto a = conn.SendMsg(CtrlrRegRead(0x41));
-	conn.InjectRx(ReplyTo(SentHeader(0), Status::OK, Value16(0x41)));
+	Bytes reply = ReplyTo(SentHeader(0), Status::OK, Value16(0x41));
+	Bytes embedded = reply;
+	embedded.erase(embedded.begin());   // no delimiter before its SOF: still inside the oversized frame
+	embedded.pop_back();
+	conn.InjectRx(Bytes(20, 0x55) + embedded + Bytes(20, 0x55));
+	std::this_thread::sleep_for(50ms);
+	EXPECT_EQ(conn.FindMessage(a)->getStatus(), Message::Status::SENT);
+
+	conn.InjectRx(reply);
 	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
 }
 
@@ -634,6 +648,50 @@ TEST_F(ProtocolV2Link, IdleDelimitersAreNotErrors)
 	auto a = conn.SendMsg(CtrlrRegRead(0x42));
 	conn.InjectRx(ReplyTo(SentHeader(0), Status::OK, Value16(0x42)));
 	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+}
+
+// Zero padding between frames (CYUSB pads every transfer to a multiple of 4 bytes) is ignored:
+// it neither opens a frame nor swallows the next one, and isn't reported
+TEST_F(ProtocolV2Link, ZeroPaddingBetweenFramesIgnored)
+{
+	auto a = conn.SendMsg(CtrlrRegRead(0x43));
+	auto b = conn.SendMsg(CtrlrRegRead(0x44));
+	const Header ra = SentHeader(0), rb = SentHeader(1);
+	conn.InjectRx(Bytes(3, Delimiter) + ReplyTo(ra, Status::OK, Value16(0x43)) + Bytes(2, Delimiter)
+		+ ReplyTo(rb, Status::OK, Value16(0x44)) + Bytes(1, Delimiter));
+	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(a), 0x43);
+	ASSERT_EQ(conn.WaitForStatus(b, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(b), 0x44);
+	EXPECT_EQ(events.Count(MessageEvents::UNEXPECTED_RX_CHAR), 0);
+}
+
+// 0xA5 inside a frame is data, not a start of frame
+TEST_F(ProtocolV2Link, SofValueInsideFrameIsData)
+{
+	auto a = conn.SendMsg(CtrlrRegRead(0x45));
+	const Bytes reply = ReplyTo(SentHeader(0), Status::OK, Value16(0xA5A5));
+	ASSERT_GE(std::count(reply.begin() + 2, reply.end(), Sof), 2) << Hex(reply);
+	conn.InjectRx(reply);
+	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(a), 0xA5A5);
+}
+
+// Frames in draft 0.11 form (no SOF) aren't accepted; a stray SOF followed by a delimiter is
+// discarded without affecting the next frame
+TEST_F(ProtocolV2Link, FrameWithoutSofOrStraySofDiscarded)
+{
+	auto a = conn.SendMsg(CtrlrRegRead(0x46));
+	const Header ra = SentHeader(0);
+	Bytes noSof = ReplyTo(ra, Status::OK, Value16(0xDEAD));
+	noSof.erase(noSof.begin() + 1);
+	conn.InjectRx(noSof);
+	EXPECT_TRUE(events.WaitFor(MessageEvents::UNEXPECTED_RX_CHAR, 1, 150ms));
+	EXPECT_EQ(conn.FindMessage(a)->getStatus(), Message::Status::SENT);
+
+	conn.InjectRx(Bytes{ Delimiter, Sof, Delimiter } + ReplyTo(ra, Status::OK, Value16(0x46)));
+	ASSERT_EQ(conn.WaitForStatus(a, 1s), Message::Status::RX_OK);
+	EXPECT_EQ(Value(a), 0x46);
 }
 
 // A frame whose LEN disagrees with its payload is discarded even though its CRC is good

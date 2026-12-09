@@ -137,20 +137,21 @@ namespace iMS::hil {
 	bool RawLink::TakeFrame(RxFrame& f)
 	{
 		while (!m_rx.empty()) {
+			// Between frames 0x00 is ignored (spec section 3)
 			if (m_rx.front() == ProtocolV2::Delimiter) {
-				// v2: skip empty frames, then everything up to the closing delimiter
-				std::size_t start = 0;
-				while (start < m_rx.size() && m_rx[start] == ProtocolV2::Delimiter) start++;
-				if (start == m_rx.size()) return false;
-				std::size_t end = start;
+				m_rx.pop_front();
+				continue;
+			}
+			if (m_rx.front() == ProtocolV2::Sof) {
+				// v2: everything after SOF up to the closing delimiter
+				std::size_t end = 1;
 				while (end < m_rx.size() && m_rx[end] != ProtocolV2::Delimiter) end++;
 				if (end == m_rx.size()) return false;
 				f = RxFrame();
 				f.v2 = true;
-				f.raw.assign(m_rx.begin() + start, m_rx.begin() + end);
+				f.raw.assign(m_rx.begin() + 1, m_rx.begin() + end);
 				f.result = ProtocolV2::DecodeFrame(f.raw.data(), f.raw.size(), f.hdr, f.payload);
-				// The device sends 0x00 before and after every frame (spec section 3), so the closing
-				// delimiter is consumed: a v1 frame may follow it directly
+				// The closing delimiter is consumed: a v1 frame may follow it directly
 				m_rx.erase(m_rx.begin(), m_rx.begin() + end + 1);
 				return true;
 			}
@@ -267,13 +268,13 @@ namespace iMS::hil {
 		// BuildFrame gives the wire form; decode its COBS body to get header | payload | CRC
 		const Bytes wire = ProtocolV2::BuildFrame(hdr, payload);
 		Bytes raw;
-		ProtocolV2::CobsDecode(wire.data() + 1, wire.size() - 2, raw);
+		ProtocolV2::CobsDecode(wire.data() + 2, wire.size() - 3, raw);
 		return raw;
 	}
 
 	Bytes Wire(const Bytes& raw)
 	{
-		Bytes w{ ProtocolV2::Delimiter };
+		Bytes w{ ProtocolV2::Delimiter, ProtocolV2::Sof };
 		const Bytes enc = ProtocolV2::CobsEncode(raw);
 		w.insert(w.end(), enc.begin(), enc.end());
 		w.push_back(ProtocolV2::Delimiter);

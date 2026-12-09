@@ -116,7 +116,7 @@ namespace iMS {
 			ProtocolV2::Header hdr;      // v2 only
 		};
 		static Request ParseRequest(const Bytes& request);
-		static bool IsV2Frame(const Bytes& frame) { return !frame.empty() && frame[0] == ProtocolV2::Delimiter; }
+		static bool IsV2Frame(const Bytes& frame) { return (frame.size() >= 2) && (frame[0] == ProtocolV2::Delimiter) && (frame[1] == ProtocolV2::Sof); }
 
 		// Build a complete v1 frame (header, payload, CRC) as the device would send it
 		static Bytes MakeFrame(ReportTypes id, std::uint8_t hdr, std::uint8_t context, std::uint16_t addr, const Bytes& payload = {});

@@ -181,7 +181,7 @@ namespace iMS::hil {
 	TEST_F(FirmwareV2, SpecTestVector)
 	{
 		// Section 12: read controller register 0 (2 bytes), SEQ 1, byte for byte
-		const Bytes vec{ 0x00, 0x02, 0x02, 0x02, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x05, 0x48, 0xF5, 0x81, 0x82, 0x00 };
+		const Bytes vec{ 0x00, 0xA5, 0x02, 0x02, 0x02, 0x01, 0x02, 0x11, 0x02, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x05, 0x48, 0xF5, 0x81, 0x82, 0x00 };
 		ASSERT_EQ(vec, ProtocolV2::BuildFrame(CtrlrRegReadV2(1, 0), {})) << "library codec disagrees with the spec vector";
 		ASSERT_TRUE(link.Send(vec));
 		RxFrame f;
@@ -245,8 +245,8 @@ namespace iMS::hil {
 		const int n = std::min<int>(MaxInflight(), 4);
 		Bytes all;
 		for (int i = 0; i < n; i++) {
-			// Each frame with its own opening and closing 0x00 (section 3: "before and after every
-			// frame"); the device returns to its idle state after each closing delimiter (section 2)
+			// Each frame as 0x00, SOF, COBS, 0x00 (section 3); the device returns to its idle state
+			// after each closing delimiter (section 2)
 			const Bytes fr = ProtocolV2::BuildFrame(CtrlrRegReadV2(static_cast<std::uint16_t>(310 + i), 0), {});
 			all.insert(all.end(), fr.begin(), fr.end());
 		}
@@ -283,12 +283,18 @@ namespace iMS::hil {
 	TEST_F(FirmwareV2, InvalidCobsIgnored)
 	{
 		// The code byte points past the end of the frame
-		ExpectIgnoredThenRecovers(Bytes{ 0x00, 0x30, 0x02, 0x01, 0x00 }, "an invalid COBS frame");
+		ExpectIgnoredThenRecovers(Bytes{ 0x00, ProtocolV2::Sof, 0x30, 0x02, 0x01, 0x00 }, "an invalid COBS frame");
 	}
 
 	TEST_F(FirmwareV2, ShortFrameIgnored)
 	{
 		ExpectIgnoredThenRecovers(Wire(Bytes(10, 0x11)), "a 10-byte frame");
+	}
+
+	TEST_F(FirmwareV2, StraySofIgnored)
+	{
+		// SOF followed at once by the delimiter (section 3)
+		ExpectIgnoredThenRecovers(Bytes{ 0x00, ProtocolV2::Sof, 0x00 }, "a stray SOF");
 	}
 
 	TEST_F(FirmwareV2, OversizedFrameIgnored)
@@ -300,7 +306,7 @@ namespace iMS::hil {
 
 	TEST_F(FirmwareV2, GarbageBetweenFramesIgnored)
 	{
-		// Section 2: in the idle state anything but 0x00, 0x01 or 0x04 is discarded
+		// Section 2: in the idle state anything but 0x00, SOF, 0x01 or 0x04 is discarded
 		ExpectIgnoredThenRecovers(Bytes{ 0x55, 0xAA, 0x7F, 0xFF, 0x33 }, "garbage bytes");
 	}
 
@@ -428,6 +434,35 @@ namespace iMS::hil {
 				ExpectReply(f, static_cast<std::uint16_t>(700 + i / 2), Status::OK);
 			}
 		}
+	}
+
+	// Section 3: zeros between frames are ignored.  CYUSB pads every transfer with 0x00 to a multiple
+	// of 4 bytes; with draft 0.11 framing the padding after one request opened a v2 frame that
+	// swallowed the next v1 request.
+	TEST_F(FirmwareV2, ZeroPaddingBetweenFramesIgnored)
+	{
+		auto pad = [](Bytes b) { b.resize((b.size() + 3) / 4 * 4 + 4, 0x00); return b; };
+		const Bytes v1 = V1RegRead(HostReport::Actions::CTRLR_REG, 0, 2).SerialStream();
+		Bytes all;
+		for (int i = 0; i < 4; i++) {
+			const Bytes a = pad(v1);
+			const Bytes b = pad(ProtocolV2::BuildFrame(CtrlrRegReadV2(static_cast<std::uint16_t>(720 + i), 0), {}));
+			all.insert(all.end(), a.begin(), a.end());
+			all.insert(all.end(), b.begin(), b.end());
+		}
+		ASSERT_TRUE(link.Send(all));
+		for (int i = 0; i < 8; i++) {
+			RxFrame f;
+			ASSERT_TRUE(link.Receive(f)) << "reply " << i << " (a padded request was swallowed?)";
+			if (i % 2 == 0) {
+				ASSERT_FALSE(f.v2) << "reply " << i << " should be v1: " << f.Describe();
+				EXPECT_EQ(f.v1.Payload<std::vector<std::uint16_t>>().at(0), ctrlrRegs[0]);
+			}
+			else {
+				ExpectReply(f, static_cast<std::uint16_t>(720 + i / 2), Status::OK);
+			}
+		}
+		EXPECT_TRUE(link.Silent(300ms)) << "extra replies after the padded requests";
 	}
 
 	// --- Flow control (section 8.2) ------------------------------------------------------------

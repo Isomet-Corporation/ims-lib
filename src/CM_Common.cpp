@@ -757,11 +757,12 @@ namespace iMS {
         }
     }
 
-    // Protocol v2 receive stream: frames are delimited by 0x00 (09-26-015-SPEC-001 section 3).
-    // Every 0x00 is a frame boundary: a frame's closing delimiter is left in place to open the next
-    // one, so after corruption at most the damaged frame is lost.  v1 interrupt frames (ID 0x49) may
-    // still arrive if interrupts were enabled with a v1 request; a chunk that is not a valid v2 frame
-    // but starts with 0x49 is tried as a v1 frame (which may itself contain 0x00 bytes).
+    // Protocol v2 receive stream (09-26-015-SPEC-001 section 3, draft 0.12): a frame is
+    // 0x00 | SOF | COBS(...) | 0x00.  Between frames 0x00 is ignored (padding, flushes, glitches)
+    // and a frame starts only on SOF; inside a frame every non-zero byte is data, up to the next
+    // 0x00.  So after corruption at most the damaged frame is lost.  v1 interrupt frames (ID 0x49)
+    // may still arrive if interrupts were enabled with a v1 request; between frames, 0x49 is tried
+    // as the start of a v1 frame (which may itself contain 0x00 bytes).
     void CM_Common::ProcessRxStreamV2()
     {
         constexpr std::uint8_t IntrId = static_cast<std::uint8_t>(ReportTypes::INTERRUPT_REPORT_ID_CTRLR);
@@ -777,7 +778,22 @@ namespace iMS {
         };
 
         while (!m_glblRx.empty()) {
+            if (m_v2Skipping) {
+                // The rest of an oversized frame: discard up to its closing delimiter
+                const auto close = std::find(m_glblRx.begin(), m_glblRx.end(), ProtocolV2::Delimiter);
+                const bool found = (close != m_glblRx.end());
+                m_glblRx.erase(m_glblRx.begin(), close);
+                if (!found) break;
+                m_v2Skipping = false;
+                continue;
+            }
+
             const std::uint8_t b = m_glblRx.front();
+
+            if (b == ProtocolV2::Delimiter) {
+                m_glblRx.pop_front();   // between frames: ignored
+                continue;
+            }
 
             if (b == IntrId) {
                 if (!ExtractFrame(v1frame, crcOk)) break;   // incomplete: wait for more bytes
@@ -793,13 +809,8 @@ namespace iMS {
                 continue;
             }
 
-            if (b != ProtocolV2::Delimiter) {
+            if (b != ProtocolV2::Sof) {
                 drop(1);   // between frames: not the start of anything
-                continue;
-            }
-
-            if ((m_glblRx.size() >= 2) && (m_glblRx[1] == ProtocolV2::Delimiter)) {
-                m_glblRx.pop_front();   // empty frame
                 continue;
             }
 
@@ -807,31 +818,36 @@ namespace iMS {
             if (close == m_glblRx.end()) {
                 if ((m_glblRx.size() - 1) > m_v2MaxEncoded) {
                     BOOST_LOG_SEV(lg::get(), sev::warning) << "v2 frame exceeds " << m_v2MaxEncoded
-                        << " encoded bytes without a delimiter; discarding";
-                    drop(1);   // the rest is dropped up to the next delimiter
+                        << " encoded bytes without a delimiter; discarding up to the next delimiter";
+                    drop(m_glblRx.size());
+                    m_v2Skipping = true;
                     continue;
                 }
                 break;  // incomplete: wait for more bytes
             }
 
             const std::size_t chunkEnd = static_cast<std::size_t>(close - m_glblRx.begin());
+            if (chunkEnd == 1) {
+                BOOST_LOG_SEV(lg::get(), sev::warning) << "Stray v2 start of frame (0x"
+                    << std::hex << std::setfill('0') << std::setw(2) << static_cast<int>(ProtocolV2::Sof)
+                    << " followed by a delimiter) discarded";
+                drop(1);
+                continue;
+            }
             const std::vector<std::uint8_t> enc(m_glblRx.begin() + 1, close);
+            m_glblRx.erase(m_glblRx.begin(), m_glblRx.begin() + chunkEnd + 1);
 
             ProtocolV2::Header hdr;
             std::vector<std::uint8_t> payload;
             const auto result = ProtocolV2::DecodeFrame(enc.data(), enc.size(), hdr, payload);
             if (result == ProtocolV2::DecodeResult::OK) {
-                m_glblRx.erase(m_glblRx.begin(), m_glblRx.begin() + chunkEnd);   // keep the closing delimiter
                 std::vector<std::uint8_t> wire;
-                wire.reserve(enc.size() + 2);
+                wire.reserve(enc.size() + 3);
                 wire.push_back(ProtocolV2::Delimiter);
+                wire.push_back(ProtocolV2::Sof);
                 wire.insert(wire.end(), enc.begin(), enc.end());
                 wire.push_back(ProtocolV2::Delimiter);
                 RouteFrameV2(hdr, payload, wire);
-                continue;
-            }
-            if (enc.front() == IntrId) {
-                m_glblRx.pop_front();   // try it as a v1 interrupt frame
                 continue;
             }
 
@@ -839,7 +855,6 @@ namespace iMS {
             ss << "v2 frame discarded (" << ProtocolV2::DecodeResultName(result) << ")";
             if (result == ProtocolV2::DecodeResult::BAD_LEN) ss << ": " << ProtocolV2::Describe(hdr, payload);
             BOOST_LOG_SEV(lg::get(), sev::warning) << ss.str() << "; wire: " << FrameHex(enc);
-            m_glblRx.erase(m_glblRx.begin(), m_glblRx.begin() + chunkEnd);
         }
 
         if (dropped) {
@@ -1095,6 +1110,7 @@ namespace iMS {
 	{
 		// Fresh receive state for each connection
 		m_glblRx.clear();
+		m_v2Skipping = false;
 		m_lateWaiting.clear();
 		m_rxCursor = 0;
 		m_lastRxTime = HRClock::now();

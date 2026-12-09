@@ -28,6 +28,9 @@ namespace ProtocolV2 {
 	constexpr std::size_t HeaderLen = 16;
 	constexpr std::size_t CrcLen = 4;
 	constexpr std::uint8_t Delimiter = 0x00;
+	// Start of frame (spec draft 0.12): a frame is 0x00 | SOF | COBS(...) | 0x00.  Between frames,
+	//  receivers ignore 0x00 and start a v2 frame only on SOF.
+	constexpr std::uint8_t Sof = 0xA5;
 
 	// TYPE field
 	enum class Kind : std::uint8_t { REQUEST = 0, RESPONSE = 1, INTERRUPT = 2, RESERVED = 3 };
@@ -84,18 +87,20 @@ namespace ProtocolV2 {
 	std::vector<std::uint8_t> CobsEncode(const std::vector<std::uint8_t>& raw);
 	bool CobsDecode(const std::uint8_t* enc, std::size_t len, std::vector<std::uint8_t>& raw);
 
-	// Largest number of bytes between delimiters for a frame with up to maxPayload bytes of payload
+	// Largest number of COBS bytes (between SOF and the closing delimiter) for a frame with up to maxPayload bytes of payload
 	std::size_t MaxEncodedLen(std::size_t maxPayload);
 
-	// Build a complete frame for the wire: 0x00 | COBS(header | payload | CRC) | 0x00.
+	// Build a complete frame for the wire: 0x00 | SOF | COBS(header | payload | CRC) | 0x00.
 	//  hdr.len is set from the payload.
 	std::vector<std::uint8_t> BuildFrame(Header hdr, const std::vector<std::uint8_t>& payload);
 
 	enum class DecodeResult { OK, BAD_COBS, TOO_SHORT, BAD_CRC, BAD_LEN };
 	const char* DecodeResultName(DecodeResult r);
-	// Decode the bytes between two delimiters.  On BAD_LEN the header is valid (CRC checked).
+	// Decode the COBS bytes between SOF and the closing delimiter.  On BAD_LEN the header is valid
+	//  (CRC checked).
 	DecodeResult DecodeFrame(const std::uint8_t* enc, std::size_t len, Header& hdr, std::vector<std::uint8_t>& payload);
-	// Decode a complete wire frame including its delimiters (as built by BuildFrame)
+	// Decode a complete wire frame including its delimiters and SOF (as built by BuildFrame).
+	//  A frame without SOF is BAD_COBS.
 	DecodeResult DecodeWireFrame(const std::vector<std::uint8_t>& wire, Header& hdr, std::vector<std::uint8_t>& payload);
 
 	// --- Diagnostics ------------------------------------------------------------------------

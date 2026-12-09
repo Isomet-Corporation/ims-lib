@@ -162,8 +162,9 @@ namespace ProtocolV2 {
 
 		std::vector<std::uint8_t> enc = CobsEncode(raw);
 		std::vector<std::uint8_t> wire;
-		wire.reserve(enc.size() + 2);
+		wire.reserve(enc.size() + 3);
 		wire.push_back(Delimiter);
+		wire.push_back(Sof);
 		wire.insert(wire.end(), enc.begin(), enc.end());
 		wire.push_back(Delimiter);
 		return wire;
@@ -216,6 +217,8 @@ namespace ProtocolV2 {
 		std::size_t first = 0, last = wire.size();
 		while ((first < last) && (wire[first] == Delimiter)) first++;
 		while ((last > first) && (wire[last - 1] == Delimiter)) last--;
+		if ((first == last) || (wire[first] != Sof)) return DecodeResult::BAD_COBS;
+		first++;
 		return DecodeFrame(wire.data() + first, last - first, hdr, payload);
 	}
 
