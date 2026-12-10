@@ -423,8 +423,7 @@ namespace iMS {
 			} while (1);
 
 			// Stop Threads
-			DeviceIsOpen = false;  // must set this to cancel threads
-            m_txcond.notify_all();
+			StopThreads();  // must do this to cancel threads
 			senderThread.join();
 			receiverThread.join();
 			parserThread.join();

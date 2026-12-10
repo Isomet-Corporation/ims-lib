@@ -111,7 +111,11 @@ namespace iMS {
 
 	void CM_TEST::HoldTransmit(bool hold)
 	{
-		m_hold = hold;
+		{
+			// Under the sender's lock, so it can't miss the change between its check and its wait
+			std::scoped_lock lk(m_txmutex);
+			m_hold = hold;
+		}
 		m_txcond.notify_all();
 	}
 
