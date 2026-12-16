@@ -81,8 +81,8 @@ register's value.
 The iMS system alone: a controller and synthesiser, with no RF amplifier. The controller and
 synthesiser are logically separate but physically joined (PCB header or one FPGA), so the
 synthesiser can't be detached: the relay's synth-removal handling (NO_TARGET, RELAY_* in PINFO)
-isn't tested on hardware. The diagnostics and external analogue input tests need an amplifier
-with the right circuitry; without one they are skipped.
+isn't tested on hardware. The diagnostics and external analogue input tests are skipped on the
+iCSA, which has neither (its firmware answers those commands with UNKNOWN_CMD).
 
 ## Effect on the system
 
