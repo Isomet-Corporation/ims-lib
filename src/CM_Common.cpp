@@ -99,6 +99,16 @@ namespace iMS {
 		return DeviceIsOpen;
 	}
 
+	void CM_Common::StopThreads()
+	{
+		{
+			std::scoped_lock lk(m_txmutex);
+			DeviceIsOpen = false;
+		}
+		m_txcond.notify_all();
+		m_tfrcond.notify_all();
+	}
+
 	void CM_Common::ReportConnectionLost(const std::string& why)
 	{
 		if (m_connLost.exchange(true)) return;
@@ -1347,7 +1357,9 @@ namespace iMS {
 		{
 			{
 				std::unique_lock<std::mutex> lck{ m_tfrmutex };
-				m_tfrcond.wait(lck, [&] {return !DeviceIsOpen || fti != nullptr; });
+				// Rechecked every 100 ms: StopThreads doesn't take m_tfrmutex (this thread holds it
+				//	for a whole transfer), so its wake-up could fall between the check and the wait
+				while (!m_tfrcond.wait_for(lck, std::chrono::milliseconds(100), [&] {return !DeviceIsOpen || fti != nullptr; })) {}
                 if (!DeviceIsOpen || (FastTransferStatus.load() == _FastTransferStatus::IDLE)) continue;
 
 				unsigned int bytesTransferred = 0;

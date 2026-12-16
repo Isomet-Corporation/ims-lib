@@ -37,6 +37,13 @@ namespace iMS::hil {
 
 	class PublicApi : public ConnectedTest {};
 
+	// Synthesiser models with no RF amplifier ADCs (forward/reflected power, DC current) and no
+	// external analogue inputs: the firmware answers those commands with UNKNOWN_CMD
+	bool HasAnalogueAdcs(const std::string& synthModel)
+	{
+		return synthModel != "iCSA";
+	}
+
 	// --- Identity and connection ---------------------------------------------------------------
 
 	TEST_P(PublicApi, IdentityMatchesDiscovery)
@@ -229,6 +236,7 @@ namespace iMS::hil {
 
 	TEST_P(PublicApi, DiagnosticsUpdate)
 	{
+		if (!HasAnalogueAdcs(ims->Synth().Model())) GTEST_SKIP() << ims->Synth().Model() << " has no RF amplifier ADCs";
 		Diagnostics diag(ims);
 		EventLog log;
 		auto sub = Subscribe(diag, DiagnosticsEvents::Count, log, &Diagnostics::DiagnosticsEventSubscribe, &Diagnostics::DiagnosticsEventUnsubscribe);
@@ -242,6 +250,7 @@ namespace iMS::hil {
 
 	TEST_P(PublicApi, AnalogInputs)
 	{
+		if (!HasAnalogueAdcs(ims->Synth().Model())) GTEST_SKIP() << ims->Synth().Model() << " has no external analogue inputs";
 		Auxiliary aux(ims);
 		EventLog log;
 		auto sub = Subscribe(aux, AuxiliaryEvents::Count, log, &Auxiliary::AuxiliaryEventSubscribe, &Auxiliary::AuxiliaryEventUnsubscribe);

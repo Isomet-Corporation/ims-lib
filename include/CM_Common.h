@@ -171,6 +171,12 @@ namespace iMS {
 		MessageEventTrigger mMsgEvent;
 
 		bool DeviceIsOpen{ false };
+		// Clears DeviceIsOpen and wakes the sender and memory-transfer threads so they exit.  Takes
+		//	m_txmutex, so the sender can't miss the change between checking DeviceIsOpen and going
+		//	to sleep (which would leave it, and Disconnect's join, stuck).  The memory-transfer
+		//	thread rechecks DeviceIsOpen every 100 ms instead: it holds m_tfrmutex for a whole
+		//	transfer, which Disconnect mustn't wait for.
+		void StopThreads();
 
 		// Message Sending Thread
 		std::chrono::milliseconds sendTimeout;

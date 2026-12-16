@@ -308,9 +308,13 @@ namespace iMS {
 			COMMTIMEOUTS ctmoNew = { 0 };
 
 			GetCommTimeouts(pImpl->fp, &ctmoNew);
-			ctmoNew.ReadIntervalTimeout = 1;
-			ctmoNew.ReadTotalTimeoutConstant = 1;
-			ctmoNew.ReadTotalTimeoutMultiplier = 1;
+			// Complete a read as soon as any byte has arrived (MAXDWORD/MAXDWORD/constant is the
+			// documented special case), or after 100 ms with nothing.  An interval timeout instead
+			// makes the driver hold each reply until its timer fires, which is quantised to the
+			// 15.6 ms system tick: harmless for v1, but it throttles v2's in-flight window
+			ctmoNew.ReadIntervalTimeout = MAXDWORD;
+			ctmoNew.ReadTotalTimeoutMultiplier = MAXDWORD;
+			ctmoNew.ReadTotalTimeoutConstant = 100;
 			ctmoNew.WriteTotalTimeoutMultiplier = 20;
 			ctmoNew.WriteTotalTimeoutConstant = 250;
 			if (!SetCommTimeouts(pImpl->fp, &ctmoNew))
@@ -404,9 +408,7 @@ namespace iMS {
 		if (DeviceIsOpen)
 		{
 			if (pImpl->fp == NULL) {
-				DeviceIsOpen = false;
-                m_txcond.notify_all();
-                m_tfrcond.notify_one();
+				StopThreads();  // must do this to cancel threads
                 SetEvent(pImpl->hShutdown);
 				return;
 			}
@@ -453,9 +455,7 @@ namespace iMS {
 			} while (1);
 
 			// Stop Threads
-			DeviceIsOpen = false;  // must set this to cancel threads
-            m_txcond.notify_all();
-            m_tfrcond.notify_one();
+			StopThreads();  // must do this to cancel threads
             SetEvent(pImpl->hShutdown);
 
 			senderThread.join();
